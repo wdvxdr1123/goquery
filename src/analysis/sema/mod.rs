@@ -16,6 +16,7 @@ mod view;
 use std::path::Path;
 
 use crate::analysis::engine::check::decls::DeclTable;
+#[cfg(test)]
 use crate::analysis::engine::check::region::RegionInfo;
 use crate::analysis::engine::types::{Operand, TypeArena, TypeId};
 use crate::index::IndexedSymbol;
@@ -24,7 +25,7 @@ use crate::workspace::Workspace;
 pub(crate) use crate::analysis::engine::check::diagnostics::{
     Code, Diagnostic, Kind, MAX_DIAGNOSTICS,
 };
-pub(crate) use crate::analysis::engine::check::region::WriteKind;
+pub(crate) use crate::analysis::engine::check::region::{RecordMask, WriteKind};
 pub(crate) use crate::analysis::engine::obj::{
     DeclId, LocalId, MemberDeclId, MethodOrigin, NamedObject, Object, Object as SemanticObject,
     Object as ObjectRef, SymbolOrigin, VarKind, decl_object,
@@ -40,14 +41,16 @@ pub(crate) use crate::analysis::engine::scope::universe::{
 pub(crate) use crate::analysis::engine::scope::{named_root, named_type};
 pub(crate) use crate::analysis::engine::types::{Constant, Qualifier, TypeDeclaration, TypeForm};
 pub(crate) use bodies::CursorBody;
-pub(crate) use completion::{CompletionSite, CompletionTypeView, MemberRequest};
+pub(crate) use completion::{
+    BINDING_MASK, COMPLETION_MASK, CompletionSite, CompletionTypeView, MemberRequest,
+};
 pub(crate) use expected::CompletionProbe;
 pub(crate) use layout::{FieldLayout, Layout, StructLayout};
 pub(crate) use members::MethodView;
 pub(crate) use members::{CallableView, MemberTypeView};
 use region_cache::{CachedRegion, RegionCoverage};
 pub(crate) use relations::TypeRelationQuery;
-pub(crate) use signatures::CheckedCallable;
+pub(crate) use signatures::{CheckedCallable, SIGNATURE_MASK};
 pub(crate) use ty::{TypeAndValue, TypeHandle, TypeInspector, TypeRef, TypeShape};
 pub(crate) use view::{LocalBindingView, LocalDeclKind, PackageView, RegionMode, RegionView};
 
@@ -100,9 +103,10 @@ impl<'a> SemanticSession<'a> {
         source: &'r str,
         offset: u32,
         mode: RegionMode,
+        mask: RecordMask,
     ) -> Option<RegionView<'r, 'a>> {
         let file = self.intern_file(file)?;
-        if !self.ensure_region(file, source, offset, mode.cursor_offset()) {
+        if !self.ensure_region_with_mask(file, source, offset, mode.cursor_offset(), mask) {
             return None;
         }
         let cached = self.cached.as_ref()?;
@@ -123,14 +127,18 @@ impl<'a> SemanticSession<'a> {
         file: &'a Path,
         source: &'r str,
         sym: &'a IndexedSymbol,
+        mask: RecordMask,
     ) -> Option<RegionView<'r, 'a>> {
         let decl = sym.declaration()?;
         let span = [decl.start as u32, decl.end as u32];
         let cache_hit = self.cached.as_ref().is_some_and(|c| {
-            c.file == file && c.span == span && c.coverage.satisfies(RegionCoverage::Full)
+            c.file == file
+                && c.span == span
+                && c.coverage.satisfies(RegionCoverage::Full)
+                && c.mask.contains(mask)
         });
         if !cache_hit {
-            if !self.build_function_region(file, source, sym, None) {
+            if !self.build_function_region_with_mask(file, source, sym, None, mask) {
                 return None;
             }
         } else {
@@ -234,10 +242,17 @@ impl<'a> SemanticSession<'a> {
             return false;
         }
         !self
-            .region_at(file, source, offset, RegionMode::Prefix(offset as usize))
+            .region_at(
+                file,
+                source,
+                offset,
+                RegionMode::Prefix(offset as usize),
+                RecordMask::EMPTY,
+            )
             .is_some_and(|view| view.is_local_defined_at(offset, name))
     }
 
+    #[cfg(test)]
     pub(super) fn region_and_arena_at(
         &mut self,
         file: &Path,
@@ -245,12 +260,7 @@ impl<'a> SemanticSession<'a> {
         offset: u32,
         cursor_offset: Option<usize>,
     ) -> Option<(&RegionInfo<'a>, &mut TypeArena<'a>)> {
-        let file = self.intern_file(file)?;
-        if !self.ensure_region(file, source, offset, cursor_offset) {
-            return None;
-        }
-        let cached = self.cached.as_ref()?;
-        Some((&cached.region, &mut self.arena))
+        self.region_and_arena_at_with_mask(file, source, offset, cursor_offset, RecordMask::ALL)
     }
 }
 

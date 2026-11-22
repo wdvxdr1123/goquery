@@ -58,6 +58,10 @@ impl UntypedTable {
         }
     }
 
+    pub(in crate::analysis::engine::check) fn contains(&self, id: ExprId) -> bool {
+        self.entries.contains_key(&id.index())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

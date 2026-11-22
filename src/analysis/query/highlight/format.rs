@@ -2,7 +2,7 @@
 use super::{MAX_FORMAT_BYTES, MAX_PRINTF_CALLS, PrintfCall};
 use crate::analysis::budget::MAX_BYTES;
 use crate::analysis::sema::{
-    DeclId, MethodOrigin, Object, RegionMode, RegionView, Semantics, TypeRef,
+    DeclId, MethodOrigin, Object, RecordMask, RegionMode, RegionView, Semantics, TypeRef,
 };
 use crate::syntax::{self, Lexer, Token, TokenKind};
 use crate::workspace::Workspace;
@@ -97,7 +97,13 @@ fn calls(
         };
 
         let phase = workspace.trace.queries.then(std::time::Instant::now);
-        let Some(mut view) = sema.region_at(file, source, open_byte, RegionMode::Full) else {
+        let Some(mut view) = sema.region_at(
+            file,
+            source,
+            open_byte,
+            RegionMode::Full,
+            RecordMask::CALLS | RecordMask::USES | RecordMask::SELECTIONS,
+        ) else {
             if let Some(phase) = phase {
                 region_time += phase.elapsed();
             }

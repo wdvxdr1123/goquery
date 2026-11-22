@@ -1,10 +1,20 @@
 //! Bounded completion projections of checked operands and exact selections.
-use super::{CallableView, MemberTypeView, Semantics};
+use super::{CallableView, MemberTypeView, RecordMask, Semantics};
 use crate::analysis::engine::check::region::RegionInfo;
 use crate::analysis::engine::obj::{DeclId, ObjectRef, SymbolOrigin};
 use crate::analysis::engine::types::{Mode, Operand, Selection, TypeArena, TypeForm, TypeId};
 use std::collections::HashSet;
 use std::path::Path;
+
+pub(crate) const COMPLETION_MASK: RecordMask = RecordMask::DEFS
+    .union(RecordMask::USES)
+    .union(RecordMask::IMPLICITS)
+    .union(RecordMask::TYPES)
+    .union(RecordMask::SELECTIONS)
+    .union(RecordMask::EXPECTED)
+    .union(RecordMask::LITERALS);
+
+pub(crate) const BINDING_MASK: RecordMask = RecordMask::DEFS.union(RecordMask::IMPLICITS);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionSite {
@@ -107,7 +117,8 @@ impl<'a> Semantics<'a> {
         source: &str,
         span: [u32; 2],
     ) -> Option<CompletionTypeView> {
-        let (region, arena) = self.region_and_arena_at(file, source, span[0], None)?;
+        let (region, arena) =
+            self.region_and_arena_at_with_mask(file, source, span[0], None, BINDING_MASK)?;
         match region.def_by_span(span)? {
             ObjectRef::TypeParam { .. } => Some(CompletionTypeView {
                 form: TypeForm::Interface,
@@ -133,7 +144,13 @@ impl<'a> Semantics<'a> {
         request: MemberRequest<'_>,
     ) -> Option<CachedCompletionSelections<'a>> {
         let file = self.intern_file(file)?;
-        if !self.ensure_region(file, source, request.offset, Some(request.offset as usize)) {
+        if !self.ensure_region_with_mask(
+            file,
+            source,
+            request.offset,
+            Some(request.offset as usize),
+            COMPLETION_MASK,
+        ) {
             return None;
         }
         let region_span = self.cached.as_ref()?.region.span;

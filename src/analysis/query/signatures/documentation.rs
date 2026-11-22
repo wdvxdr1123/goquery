@@ -42,6 +42,7 @@ pub(super) fn for_function(
             source,
             ident_span[0],
             crate::analysis::sema::RegionMode::from_cursor(cursor_offset),
+            crate::analysis::sema::SIGNATURE_MASK,
         )?;
         let obj = view.use_or_selection(ident_span)?;
         match obj {

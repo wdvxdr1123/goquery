@@ -160,6 +160,163 @@ fn highlights_concrete_methods_across_single_and_multiple_candidate_bodies() {
 }
 
 #[test]
+fn document_highlight_cursor_first_pruning_preserves_target_classes() {
+    let dep = "package dep\n\nfunc Helper() int { return 1 }\n";
+    let main = concat!(
+        "package main\n",
+        "\n",
+        "import \"example.com/hl/dep\"\n",
+        "\n",
+        "type I interface {\n",
+        "\tDo()\n",
+        "}\n",
+        "\n",
+        "type S struct {\n",
+        "\tdep int\n",
+        "\tF   int\n",
+        "}\n",
+        "\n",
+        "func (S) Run() {}\n",
+        "\n",
+        "func localShadow() int {\n",
+        "\tv := 1\n",
+        "\tv = v + 2\n",
+        "\treturn v\n",
+        "}\n",
+        "\n",
+        "func otherLocals(s S, i I) int {\n",
+        "\tv := dep.Helper()\n",
+        "\tHelper := v + s.dep + s.F\n",
+        "\ts.Run()\n",
+        "\ti.Do()\n",
+        "\treturn Helper\n",
+        "}\n",
+        "\n",
+        "func moreCalls(s S, i I) int {\n",
+        "\t_ = S{F: dep.Helper()}\n",
+        "\tfn := S.Run\n",
+        "\tfn(s)\n",
+        "\ti.Do()\n",
+        "\treturn dep.Helper()\n",
+        "}\n",
+    );
+    let mut server = TestServer::start(
+        "highlight-cursor-first-pruning",
+        &[
+            ("go.mod", "module example.com/hl\n\ngo 1.27\n"),
+            ("dep/dep.go", dep),
+            ("main.go", main),
+        ],
+    );
+    let uri = server.uri("main.go");
+    server.did_open(&uri, main);
+
+    let highlight_items = |server: &mut TestServer, offset: usize| -> Vec<(usize, usize, u64)> {
+        let reply = server.document_highlight(&uri, main, offset);
+        let lines: Vec<usize> = std::iter::once(0)
+            .chain(main.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        reply["result"]
+            .as_array()
+            .expect("highlight rows")
+            .iter()
+            .map(|row| {
+                let s_line = row["range"]["start"]["line"].as_u64().unwrap() as usize;
+                let s_col = row["range"]["start"]["character"].as_u64().unwrap() as usize;
+                let e_line = row["range"]["end"]["line"].as_u64().unwrap() as usize;
+                let e_col = row["range"]["end"]["character"].as_u64().unwrap() as usize;
+                (
+                    lines[s_line] + s_col,
+                    lines[e_line] + e_col,
+                    row["kind"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    // 1. Local variable skips all other regions (including other functions declaring `v`).
+    let v_decl = main.find("\tv := 1").unwrap() + 1;
+    let v_assign = main.find("\tv = v + 2").unwrap() + 1;
+    let v_add = v_assign + 4;
+    let v_ret = main.find("\treturn v").unwrap() + 8;
+    assert_eq!(
+        highlight_items(&mut server, v_decl),
+        vec![
+            (v_decl, v_decl + 1, 3),
+            (v_assign, v_assign + 1, 3),
+            (v_add, v_add + 1, 2),
+            (v_ret, v_ret + 1, 2),
+        ],
+        "local variable highlight must stay within cursor region"
+    );
+
+    // 2. Package qualifier highlights import path + all `dep.Helper()` qualifiers, excluding `s.dep`.
+    let import_path = main.find("\"example.com/hl/dep\"").unwrap();
+    let dep_uses: Vec<usize> = main.match_indices("dep.Helper()").map(|(i, _)| i).collect();
+    assert_eq!(dep_uses.len(), 3);
+    let mut expected_dep = vec![(import_path, import_path + "\"example.com/hl/dep\"".len(), 1)];
+    expected_dep.extend(dep_uses.iter().map(|&off| (off, off + 3, 1)));
+    assert_eq!(
+        highlight_items(&mut server, dep_uses[0]),
+        expected_dep,
+        "package qualifier highlight must match all unqualified package refs without s.dep"
+    );
+
+    // 3. Cross-package qualified symbol highlights all `dep.Helper` uses, excluding local `Helper`.
+    let helper_uses: Vec<usize> = dep_uses.iter().map(|&i| i + 4).collect();
+    let expected_helper: Vec<_> = helper_uses.iter().map(|&off| (off, off + 6, 1)).collect();
+    assert_eq!(
+        highlight_items(&mut server, helper_uses[0]),
+        expected_helper,
+        "cross-package symbol highlight must exclude unqualified local of same name"
+    );
+
+    // 4. Concrete method highlights declaration, selector call, and method expression.
+    let run_decl = main.find("Run() {}").unwrap();
+    let run_call = main.find("s.Run()").unwrap() + 2;
+    let run_expr = main.find("S.Run").unwrap() + 2;
+    assert_eq!(
+        highlight_items(&mut server, run_call),
+        vec![
+            (run_decl, run_decl + 3, 1),
+            (run_call, run_call + 3, 1),
+            (run_expr, run_expr + 3, 1),
+        ],
+        "concrete method highlight must include declaration and selector/method-expr uses"
+    );
+
+    // 5. Interface method highlights interface declaration and all selector calls.
+    let do_decl = main.find("\tDo()").unwrap() + 1;
+    let do_calls: Vec<usize> = main.match_indices("i.Do()").map(|(i, _)| i + 2).collect();
+    assert_eq!(do_calls.len(), 2);
+    assert_eq!(
+        highlight_items(&mut server, do_calls[0]),
+        vec![
+            (do_decl, do_decl + 2, 1),
+            (do_calls[0], do_calls[0] + 2, 1),
+            (do_calls[1], do_calls[1] + 2, 1),
+        ],
+        "interface method highlight must include interface declaration and selector calls"
+    );
+
+    // 6. Struct field highlights declaration, selector read, and composite literal key write.
+    let f_decl = main.find("\tF   int").unwrap() + 1;
+    let f_read = main.find("s.F").unwrap() + 2;
+    let f_lit = main.find("S{F:").unwrap() + 2;
+    assert_eq!(
+        highlight_items(&mut server, f_read),
+        vec![
+            (f_decl, f_decl + 1, 1),
+            (f_read, f_read + 1, 2),
+            (f_lit, f_lit + 1, 3),
+        ],
+        "struct field highlight must include decl, selector read, and composite literal write"
+    );
+
+    server.shutdown();
+}
+
+#[test]
 fn default_diagnostics_wait_for_save() {
     let initial = "package p\nfunc f() { _ = openMissing }\n";
     let edited = "package p\nfunc f() { _ = savedMissing }\n";

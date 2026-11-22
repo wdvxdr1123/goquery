@@ -6,8 +6,8 @@ use super::locations::NavigationLocation;
 use super::{Context, Location, SourceRange};
 use crate::analysis::resolve::NameProbe;
 use crate::analysis::sema::{
-    MemberDeclId, MethodOrigin, RegionMode, SemanticObject, SemanticObject as ObjectRef,
-    SymbolOrigin, identifier_at, lexical_name_spans,
+    MemberDeclId, MethodOrigin, RecordMask, RegionMode, SemanticObject,
+    SemanticObject as ObjectRef, SymbolOrigin, identifier_at, lexical_name_spans,
 };
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::{Lexer, TokenKind};
@@ -364,6 +364,7 @@ impl<'a> Context<'a> {
                     doc.source(),
                     offset as u32,
                     RegionMode::Prefix(offset),
+                    RecordMask::EMPTY,
                 )
                 .is_some_and(|view| view.is_range_blank([s, e]))
             {

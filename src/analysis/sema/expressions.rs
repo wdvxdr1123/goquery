@@ -1,5 +1,5 @@
 //! Ad-hoc expression queries use the same checker state as enclosing regions.
-use super::{RegionView, Semantics};
+use super::{RecordMask, RegionView, Semantics};
 use crate::analysis::engine::budget::MAX_BYTES;
 use crate::analysis::engine::check::{RegionChecker, region::RegionInfo};
 use crate::analysis::engine::scope::tree::ScopeTree;
@@ -11,6 +11,7 @@ impl<'a> Semantics<'a> {
         &mut self,
         file: &Path,
         text: &str,
+        mask: RecordMask,
         visit: impl FnOnce(&mut RegionView<'_, 'a>, [u32; 2]) -> Option<R>,
     ) -> Option<R> {
         if text.len() > MAX_BYTES {
@@ -27,7 +28,7 @@ impl<'a> Semantics<'a> {
         let scopes = ScopeTree::from_function(text, 0, None, 0, &tree, None);
         let span = [0, u32::try_from(text.len()).ok()?];
         self.prepare_for_new_region();
-        let mut region = RegionInfo::new(None, span, scopes);
+        let mut region = RegionInfo::with_mask(None, span, scopes, mask);
         RegionChecker::new(
             &mut self.arena,
             &mut self.decls,

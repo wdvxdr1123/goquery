@@ -1,5 +1,5 @@
 //! Presentation projections of proven native member selections.
-use super::Semantics;
+use super::{RecordMask, Semantics};
 use crate::analysis::engine::obj::{DeclId, MemberDeclId, MethodOrigin, ObjectRef};
 use crate::analysis::engine::types::{Qualifier, Selection, SelectionKind, TypeArena, TypeId};
 use std::path::Path;
@@ -132,7 +132,10 @@ impl<'a> Semantics<'a> {
         expected: MemberDeclId<'_>,
     ) -> Option<MemberTypeView> {
         let (ty, selection) = {
-            let (region, _) = self.region_and_arena_at(file, source, span[0], None)?;
+            let mask =
+                RecordMask::DEFS | RecordMask::USES | RecordMask::TYPES | RecordMask::SELECTIONS;
+            let (region, _) =
+                self.region_and_arena_at_with_mask(file, source, span[0], None, mask)?;
             let object = region
                 .def_by_span(span)
                 .or_else(|| region.use_by_span(span))
@@ -255,7 +258,13 @@ impl<'a> Semantics<'a> {
         source: &str,
         span: [u32; 2],
     ) -> Option<SelectedPromotion<'a>> {
-        let (region, arena) = self.region_and_arena_at(file, source, span[0], None)?;
+        let (region, arena) = self.region_and_arena_at_with_mask(
+            file,
+            source,
+            span[0],
+            None,
+            RecordMask::SELECTIONS,
+        )?;
         let selection = region.selection_by_span(span)?.clone();
         let indices = selection.indices.as_slice();
         let indices = if selection.kind == SelectionKind::FieldVal {

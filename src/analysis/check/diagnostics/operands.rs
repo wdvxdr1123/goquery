@@ -16,6 +16,11 @@ impl RegionChecker<'_, '_> {
         expr: ExprId,
         context: &str,
     ) -> Option<()> {
+        if !(self.record_mask.contains(RecordMask::DIAGNOSTICS)
+            || (self.record_mask.contains(RecordMask::TYPES) && self.untyped.contains(expr)))
+        {
+            return Some(());
+        }
         let int_bits = self.int_bits()?;
         let result = self.arena.check_assignment(source, target, int_bits);
         match result {

@@ -1,5 +1,5 @@
 //! Completion compatibility uses checked expectations and native assignments.
-use super::completion::{CompletionSite, completion_receiver};
+use super::completion::{COMPLETION_MASK, CompletionSite, completion_receiver};
 use super::{MemberRequest, Semantics};
 use crate::analysis::engine::obj::{DeclId, ObjectRef};
 use crate::analysis::engine::types::{Mode, Operand};
@@ -35,7 +35,13 @@ impl<'a> Semantics<'a> {
         if probes.len() > 200 {
             return None;
         }
-        self.region_and_arena_at(file, source, offset, Some(offset as usize))?;
+        self.region_and_arena_at_with_mask(
+            file,
+            source,
+            offset,
+            Some(offset as usize),
+            COMPLETION_MASK,
+        )?;
         let cached_selections =
             member.and_then(|request| self.completion_selections(file, source, request));
         let region = &self.cached.as_ref()?.region;

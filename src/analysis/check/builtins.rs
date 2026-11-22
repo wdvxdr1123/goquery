@@ -63,16 +63,21 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         } else {
             self.evaluate_builtin(&call)
         };
-        let info = self.build_call_site_info(
-            span,
-            function,
-            arguments,
-            Some(ObjectRef::BuiltinFunction(builtin)),
-            None,
-            false,
-            result.is_some_and(|op| op.mode == Mode::Constant),
-        );
-        self.region.calls.push(info);
+        if self
+            .record_mask
+            .contains(crate::analysis::engine::check::region::RecordMask::CALLS)
+        {
+            let info = self.build_call_site_info(
+                span,
+                function,
+                arguments,
+                Some(ObjectRef::BuiltinFunction(builtin)),
+                None,
+                false,
+                result.is_some_and(|op| op.mode == Mode::Constant),
+            );
+            self.record_call(info);
+        }
         result.map_or_else(ExprOutcome::invalid, ExprOutcome::Value)
     }
 

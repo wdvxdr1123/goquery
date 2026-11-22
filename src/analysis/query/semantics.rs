@@ -2,7 +2,7 @@
 use super::locations::NavigationLocation;
 use super::{Context, Location, SourceRange};
 use crate::analysis::sema::{
-    CursorBody, LocalDeclKind, Object, RegionMode, SymbolOrigin, TypeDeclaration,
+    CursorBody, LocalDeclKind, Object, RecordMask, RegionMode, SymbolOrigin, TypeDeclaration,
 };
 use crate::syntax::{Lexer, TokenKind};
 use std::borrow::Cow;
@@ -96,7 +96,20 @@ impl<'a> Context<'a> {
         let (doc, sema) = self.split();
         let workspace = doc.workspace();
         let source = doc.source();
-        let Some(mut view) = sema.region_at(doc.file(), source, off, mode) else {
+        let mask = {
+            let base = RecordMask::DEFS
+                | RecordMask::USES
+                | RecordMask::IMPLICITS
+                | RecordMask::TYPES
+                | RecordMask::SELECTIONS
+                | RecordMask::INSTANCES;
+            if selected.is_none() {
+                base | RecordMask::CALLS
+            } else {
+                base
+            }
+        };
+        let Some(mut view) = sema.region_at(doc.file(), source, off, mode, mask) else {
             return Ok(Vec::new());
         };
         if let Some((span, obj)) = view.object_at(off) {

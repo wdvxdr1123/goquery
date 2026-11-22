@@ -1,7 +1,7 @@
 //! Bounded lexical and semantic completion candidates; no protocol items.
 use super::{Completion, CompletionMember, Kind};
 use crate::analysis::query::Context;
-use crate::analysis::sema::{CompletionProbe, DeclId, RegionMode, SemanticObject};
+use crate::analysis::sema::{COMPLETION_MASK, CompletionProbe, DeclId, RegionMode, SemanticObject};
 use crate::fuzzy::CompletionMatcher;
 use crate::index::IndexedSymbol as Symbol;
 use crate::text::SourceMap;
@@ -69,7 +69,13 @@ pub(super) fn collect(
         u32::try_from(offset)
             .ok()
             .and_then(|off| {
-                sema.region_at(doc.file(), doc.source(), off, RegionMode::Prefix(offset))
+                sema.region_at(
+                    doc.file(),
+                    doc.source(),
+                    off,
+                    RegionMode::Prefix(offset),
+                    COMPLETION_MASK,
+                )
             })
             .map(|view| {
                 view.visible_locals_at(offset as u32)

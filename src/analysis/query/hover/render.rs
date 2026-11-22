@@ -694,22 +694,28 @@ pub(super) fn local_by_parts(
                 let (doc_view, sema) = context.split();
                 let doc_file = doc_view.file();
                 let doc_source = doc_view.source();
-                sema.region_at(doc_file, doc_source, def_span[0], RegionMode::Full)
-                    .and_then(|mut view| {
-                        if let Some(tv) = view.local_operand(id?)
-                            && let Some(rendered) = view.types().format_for_local(
-                                tv.ty,
-                                doc_file,
-                                Qualifier::Presentation(doc_file),
-                            )
-                        {
-                            return Some(rendered);
-                        }
-                        let ann = annotation_after_decl_name(doc_source, def_span[1] as usize)?;
-                        let named = named_type(ann)?;
-                        let qualifier = named_root(&named).split('.').next()?;
-                        (!view.is_local_defined_at(def_span[1], qualifier)).then_some(named)
-                    })
+                sema.region_at(
+                    doc_file,
+                    doc_source,
+                    def_span[0],
+                    RegionMode::Full,
+                    super::HOVER_MASK,
+                )
+                .and_then(|mut view| {
+                    if let Some(tv) = view.local_operand(id?)
+                        && let Some(rendered) = view.types().format_for_local(
+                            tv.ty,
+                            doc_file,
+                            Qualifier::Presentation(doc_file),
+                        )
+                    {
+                        return Some(rendered);
+                    }
+                    let ann = annotation_after_decl_name(doc_source, def_span[1] as usize)?;
+                    let named = named_type(ann)?;
+                    let qualifier = named_root(&named).split('.').next()?;
+                    (!view.is_local_defined_at(def_span[1], qualifier)).then_some(named)
+                })
             };
             rendered.map(|ty| {
                 let formatted =
@@ -768,7 +774,13 @@ fn local_constant(
     let (ty, value, span) = {
         let (doc, sema) = context.split();
         let doc_file = doc.file();
-        let mut view = sema.region_at(doc_file, doc.source(), sel0, RegionMode::Full)?;
+        let mut view = sema.region_at(
+            doc_file,
+            doc.source(),
+            sel0,
+            RegionMode::Full,
+            super::HOVER_MASK,
+        )?;
         let tv: TypeAndValue<'_> = view.local_operand(id)?;
         tv.mode_is_const.then_some(())?;
         let span = view.local_init_span(id)?;

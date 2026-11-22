@@ -1,5 +1,5 @@
 //! Instantiated function hover shares native argument inference and proofs.
-use super::{Context, import_qualifier, render};
+use super::{Context, HOVER_MASK, import_qualifier, render};
 use std::ops::Range;
 use std::path::Path;
 
@@ -30,6 +30,7 @@ pub(super) fn instantiated(
             doc.source(),
             s0,
             crate::analysis::sema::RegionMode::Full,
+            HOVER_MASK,
         ) && let Some(inst) = view.instance_by_span([s0, s1])
             && matches!(
                 inst.target,
@@ -58,7 +59,7 @@ pub(super) fn instantiated(
             let r1 = u32::try_from(span.end.checked_sub(base)?).ok()?;
             let text = text.to_owned();
             let file = context.file();
-            context.with_sema(|sema| sema.with_expression(file, &text, |view, _| {
+            context.with_sema(|sema| sema.with_expression(file, &text, HOVER_MASK, |view, _| {
                 let inst = view.instance_by_span([r0, r1])?;
                 if !matches!(inst.target, crate::analysis::sema::SemanticObject::Func(d) if d.file == decl_file && std::ptr::eq(d.symbol, symbol)) {
                     return None;

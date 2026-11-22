@@ -11,9 +11,10 @@ mod format;
 use super::navigation;
 use super::{Context, SourceRange};
 use crate::analysis::sema::{
-    MemberDeclId, MethodOrigin, RegionView, SemanticObject, SemanticSession, SymbolOrigin, VarKind,
-    WriteKind,
+    MemberDeclId, MethodOrigin, RecordMask, RegionView, SemanticObject, SemanticSession,
+    SymbolOrigin, VarKind, WriteKind,
 };
+use crate::index::IndexedFile;
 use crate::syntax::{BlockTree, ExprId, ExprKind, Lexer, Parameter, StmtKind, TokenKind};
 use crate::text::SourceMap;
 use crate::workspace::Workspace;
@@ -21,6 +22,11 @@ pub(crate) use format::collect_region_format_directives;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+const HIGHLIGHT_MASK: RecordMask = RecordMask::DEFS
+    .union(RecordMask::USES)
+    .union(RecordMask::SELECTIONS)
+    .union(RecordMask::WRITES);
 
 const MAX_HIGHLIGHTS: usize = 4096;
 const MAX_FUNCTIONS: usize = 512;
@@ -157,42 +163,38 @@ impl<'a> Context<'a> {
         };
 
         let mut aborted = false;
-        let region_spans: Vec<[u32; 2]> = candidates
-            .iter()
-            .map(|c| [c.span.start as u32, c.span.end as u32])
-            .collect();
+        let in_cursor_region =
+            |[rs, re]: [u32; 2]| (rs as usize) <= offset && offset <= (re as usize);
+        let visit_region = |view: &mut RegionView<'_, 'a>,
+                            candidates: &mut [Candidate<'a>],
+                            collector: &mut BodyCollector<'_, '_>,
+                            aborted: &mut bool| {
+            if *aborted || collector.exhausted {
+                return;
+            }
+            if cancellation.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                *aborted = true;
+                return;
+            }
+            let r_span = view.span();
+            let lo = candidates.partition_point(|c| c.span.start < r_span[0] as usize);
+            let hi = candidates.partition_point(|c| c.span.end <= r_span[1] as usize);
+            let slice = &mut candidates[lo..hi];
+            collector.visit_region(view, offset, slice);
+            for candidate in slice {
+                resolve_region_candidate(workspace, interned_file, source, &map, view, candidate);
+            }
+        };
 
+        // Phase 1: check only the cursor's enclosing region so local/singleton
+        // targets can return immediately and qualified/method targets can prune
+        // unrelated regions in Phase 2.
         sema.visit_matching_file_regions(
             interned_file,
             source,
-            |[rs, re]| {
-                ((rs as usize) <= offset && offset <= (re as usize))
-                    || has_span_in(&region_spans, rs, re)
-            },
-            |view| {
-                if aborted || collector.exhausted {
-                    return;
-                }
-                if cancellation.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    aborted = true;
-                    return;
-                }
-                let r_span = view.span();
-                let lo = candidates.partition_point(|c| c.span.start < r_span[0] as usize);
-                let hi = candidates.partition_point(|c| c.span.end <= r_span[1] as usize);
-                let slice = &mut candidates[lo..hi];
-                collector.visit_region(view, offset, slice);
-                for candidate in slice {
-                    resolve_region_candidate(
-                        workspace,
-                        interned_file,
-                        source,
-                        &map,
-                        view,
-                        candidate,
-                    );
-                }
-            },
+            HIGHLIGHT_MASK,
+            in_cursor_region,
+            |view| visit_region(view, &mut candidates, &mut collector, &mut aborted),
         );
         crate::error::check_cancelled(cancellation)?;
         if aborted || collector.exhausted {
@@ -201,6 +203,44 @@ impl<'a> Context<'a> {
 
         let imported = sema.imported_name(interned_file, spelling);
         let (target, class) = cursor_target(&candidates[cursor_idx], spelling, imported);
+
+        // Phase 2: visit only non-cursor regions that can still contain a
+        // matching occurrence for `target`.
+        match phase2_filter(workspace, interned_file, stub, &target) {
+            Phase2Filter::Skip => {}
+            filter => {
+                let phase2_spans: Vec<[u32; 2]> = candidates
+                    .iter()
+                    .filter_map(|c| {
+                        let span = [c.span.start as u32, c.span.end as u32];
+                        let keep = match filter {
+                            Phase2Filter::Skip => false,
+                            Phase2Filter::UnqualifiedOnly => !c.after_dot,
+                            Phase2Filter::QualifiedOrDecl(decl) => {
+                                c.after_dot || decl == Some(span)
+                            }
+                            Phase2Filter::Any => true,
+                        };
+                        keep.then_some(span)
+                    })
+                    .collect();
+                if !phase2_spans.is_empty() {
+                    sema.visit_matching_file_regions(
+                        interned_file,
+                        source,
+                        HIGHLIGHT_MASK,
+                        |[rs, re]| {
+                            !in_cursor_region([rs, re]) && has_span_in(&phase2_spans, rs, re)
+                        },
+                        |view| visit_region(view, &mut candidates, &mut collector, &mut aborted),
+                    );
+                    crate::error::check_cancelled(cancellation)?;
+                    if aborted || collector.exhausted {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
 
         if workspace.trace.queries {
             eprintln!(
@@ -298,6 +338,75 @@ fn identifier_at(source: &str, offset: usize) -> Option<Range<usize>> {
         }
     }
     found
+}
+
+#[derive(Clone, Copy)]
+enum Phase2Filter {
+    /// Target is strictly local to the cursor region or a singleton `_` decl.
+    Skip,
+    /// Only candidates without a leading `.` can match (package qualifier, builtin, unresolved).
+    UnqualifiedOnly,
+    /// Only candidates with a leading `.` (plus optional in-file declaration span) can match.
+    QualifiedOrDecl(Option<[u32; 2]>),
+    /// Any candidate in the region can match (same-package global, field, dot-imported global).
+    Any,
+}
+
+fn phase2_filter(
+    workspace: &Workspace,
+    file: &Path,
+    stub: &IndexedFile,
+    target: &Target<'_>,
+) -> Phase2Filter {
+    match target {
+        Target::Singleton => Phase2Filter::Skip,
+        Target::Object(obj) if obj.is_local() => Phase2Filter::Skip,
+        Target::Package { .. }
+        | Target::Unresolved(_)
+        | Target::Object(
+            SemanticObject::PkgName { .. }
+            | SemanticObject::BuiltinFunction(_)
+            | SemanticObject::BuiltinType(_)
+            | SemanticObject::BuiltinConst(_)
+            | SemanticObject::Nil,
+        ) => Phase2Filter::UnqualifiedOnly,
+        Target::Object(SemanticObject::Method(MethodOrigin::Concrete(decl))) => {
+            Phase2Filter::QualifiedOrDecl(
+                (decl.file == file).then_some([decl.symbol.start as u32, decl.symbol.end as u32]),
+            )
+        }
+        Target::Object(SemanticObject::Method(MethodOrigin::Interface(member))) => {
+            Phase2Filter::QualifiedOrDecl(
+                (!member.builtin && member.file == file).then_some(member.selection),
+            )
+        }
+        Target::Object(
+            SemanticObject::Func(decl)
+            | SemanticObject::Var {
+                origin: SymbolOrigin::Package(decl),
+                ..
+            }
+            | SemanticObject::Const(SymbolOrigin::Package(decl))
+            | SemanticObject::TypeName {
+                origin: SymbolOrigin::Package(decl),
+                ..
+            },
+        ) => {
+            let same_package = decl.file.parent() == file.parent()
+                && workspace
+                    .files
+                    .get(decl.file)
+                    .is_some_and(|s| s.package == stub.package);
+            if !same_package && !stub.imports.iter().any(|i| i.is_dot()) {
+                Phase2Filter::QualifiedOrDecl(None)
+            } else {
+                Phase2Filter::Any
+            }
+        }
+        Target::Object(SemanticObject::Field(_)) => Phase2Filter::Any,
+        // All `is_local()` objects were handled above.
+        Target::Object(_) => Phase2Filter::Skip,
+    }
 }
 
 fn has_span_in(spans: &[[u32; 2]], start: u32, end: u32) -> bool {

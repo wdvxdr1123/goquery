@@ -14,6 +14,7 @@ const MAX_REGION_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 pub(crate) struct RecordMask(u16);
 
 impl RecordMask {
+    pub(crate) const EMPTY: Self = Self(0);
     pub(crate) const DEFS: Self = Self(1 << 0);
     pub(crate) const USES: Self = Self(1 << 1);
     pub(crate) const IMPLICITS: Self = Self(1 << 2);
@@ -25,6 +26,7 @@ impl RecordMask {
     pub(crate) const LITERALS: Self = Self(1 << 8);
     pub(crate) const CALLS: Self = Self(1 << 9);
     pub(crate) const DIAGNOSTICS: Self = Self(1 << 10);
+    #[cfg(test)]
     pub(crate) const ALL: Self = Self((1 << 11) - 1);
 
     pub(crate) const fn contains(self, other: Self) -> bool {
@@ -146,10 +148,6 @@ pub(crate) struct RegionInfo<'a> {
 }
 
 impl<'a> RegionInfo<'a> {
-    pub(crate) fn new(owner: Option<DeclId<'a>>, span: [u32; 2], scopes: ScopeTree) -> Self {
-        Self::with_mask(owner, span, scopes, RecordMask::ALL)
-    }
-
     pub(crate) fn with_mask(
         owner: Option<DeclId<'a>>,
         span: [u32; 2],

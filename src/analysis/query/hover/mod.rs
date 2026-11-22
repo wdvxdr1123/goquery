@@ -18,10 +18,18 @@ pub(crate) use content::{HoverContent, HoverLink};
 
 use super::navigation::Target;
 use super::{Context, SourceRange};
+use crate::analysis::sema::RecordMask;
 use crate::syntax::{Lexer, TokenKind};
 use crate::text::SourceMap;
 use std::ops::Range;
 use std::path::Path;
+
+pub(super) const HOVER_MASK: RecordMask = RecordMask::DEFS
+    .union(RecordMask::USES)
+    .union(RecordMask::IMPLICITS)
+    .union(RecordMask::TYPES)
+    .union(RecordMask::SELECTIONS)
+    .union(RecordMask::INSTANCES);
 
 /// Resolve the identifier under the cursor into hover facts.
 pub(crate) fn execute(
@@ -72,6 +80,7 @@ pub(crate) fn execute(
                 doc.source(),
                 selected[0],
                 crate::analysis::sema::RegionMode::Full,
+                HOVER_MASK,
             )
             .and_then(|view| {
                 if let Some(site) = view
@@ -192,6 +201,7 @@ fn package_initializer_target(
             doc.source(),
             s0,
             crate::analysis::sema::RegionMode::Full,
+            HOVER_MASK,
         )
         .and_then(|view| view.use_or_selection([s0, s1]))
     } else {
@@ -206,7 +216,9 @@ fn package_initializer_target(
         let r1 = u32::try_from(span.end.checked_sub(base)?).ok()?;
         let text = text.to_owned();
         context.with_sema(|sema| {
-            sema.with_expression(file, &text, |view, _| view.use_or_selection([r0, r1]))
+            sema.with_expression(file, &text, HOVER_MASK, |view, _| {
+                view.use_or_selection([r0, r1])
+            })
         })
     });
     let Some(obj) = resolved else {

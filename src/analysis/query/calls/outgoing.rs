@@ -1,7 +1,7 @@
 //! Expand nested bodies on demand, attributing their calls to the named function.
 use super::{CallGroup, Groups, finish, record_call};
 use crate::analysis::query::{Context, SourceRange};
-use crate::analysis::sema::{MethodOrigin, ObjectRef};
+use crate::analysis::sema::{MethodOrigin, ObjectRef, RecordMask};
 use crate::index::IndexedSymbol as Symbol;
 use crate::text::SourceMap;
 use std::path::Path;
@@ -32,18 +32,22 @@ impl<'a, View> Context<'a, View> {
             let Some(interned_file) = sema.intern_file(file) else {
                 return Ok(finish(groups));
             };
+            let call_mask = RecordMask::CALLS | RecordMask::USES | RecordMask::SELECTIONS;
             let view = if target.is_value() {
                 let Some(view) = sema.region_at(
                     interned_file,
                     &source,
                     start as u32,
                     crate::analysis::sema::RegionMode::Full,
+                    call_mask,
                 ) else {
                     return Ok(finish(groups));
                 };
                 view
             } else {
-                let Some(view) = sema.check_function_view(interned_file, &source, target) else {
+                let Some(view) =
+                    sema.check_function_view(interned_file, &source, target, call_mask)
+                else {
                     return Ok(finish(groups));
                 };
                 view

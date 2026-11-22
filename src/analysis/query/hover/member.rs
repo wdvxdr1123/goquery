@@ -1,5 +1,5 @@
 //! Checked anonymous fields and universe methods, with source-only presentation.
-use super::{Context, HoverContent, SourceRange, doc, render, size};
+use super::{Context, HOVER_MASK, HoverContent, SourceRange, doc, render, size};
 use crate::analysis::sema::{
     FieldLayout, MemberDeclId, MethodOrigin, Qualifier, RegionMode, SemanticObject,
 };
@@ -19,7 +19,13 @@ pub(super) fn checked(
         let (doc, sema) = context.split();
         let workspace = doc.workspace();
         let file = doc.file();
-        let mut view = sema.region_at(file, doc.source(), selected[0], RegionMode::Full)?;
+        let mut view = sema.region_at(
+            file,
+            doc.source(),
+            selected[0],
+            RegionMode::Full,
+            HOVER_MASK,
+        )?;
         let (found, object) = view.object_at(selected[0])?;
         if found != selected {
             return None;

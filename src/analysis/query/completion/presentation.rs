@@ -3,7 +3,7 @@ use super::signatures::signature_in_source;
 use super::{CallableSignature, Kind, Presentation, SignatureSource};
 use crate::analysis::query::DocumentView;
 use crate::analysis::sema::{
-    DeclId, Qualifier, RegionMode, SemanticObject, SemanticSession, TypeForm,
+    BINDING_MASK, DeclId, Qualifier, RegionMode, SemanticObject, SemanticSession, TypeForm,
 };
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::{AggregateMember, TokenKind};
@@ -235,7 +235,13 @@ pub(in crate::analysis::query) fn binding_detail(
     selection: [u32; 2],
     scope_start: u32,
 ) -> Option<String> {
-    let mut view = sema.region_at(doc.file(), doc.source(), selection[0], RegionMode::Full)?;
+    let mut view = sema.region_at(
+        doc.file(),
+        doc.source(),
+        selection[0],
+        RegionMode::Full,
+        BINDING_MASK,
+    )?;
     let (id, _) = view.local_binding_at(selection, scope_start as usize)?;
     let op = view.local_operand(id)?;
     let rendered = view.format_type_for_local(op.ty, Qualifier::RelativeTo(doc.file()))?;

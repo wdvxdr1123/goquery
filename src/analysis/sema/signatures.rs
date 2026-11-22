@@ -1,8 +1,14 @@
 //! Callable views come from checked signatures, never initializer spelling.
-use super::{CallableView, MemberTypeView, Semantics};
+use super::completion::BINDING_MASK;
+use super::{CallableView, MemberTypeView, RecordMask, Semantics};
 use crate::analysis::engine::obj::{BuiltinFunction, ObjectRef};
 use crate::analysis::engine::types::Mode;
 use std::path::Path;
+
+pub(crate) const SIGNATURE_MASK: RecordMask = RecordMask::USES
+    .union(RecordMask::TYPES)
+    .union(RecordMask::SELECTIONS)
+    .union(RecordMask::CALLS);
 
 pub(crate) enum CheckedCallable {
     Builtin(BuiltinFunction),
@@ -20,7 +26,13 @@ impl Semantics<'_> {
         in_call: bool,
     ) -> Option<CheckedCallable> {
         let (ty, object) = {
-            let (region, _) = self.region_and_arena_at(file, source, callee[0], cursor)?;
+            let (region, _) = self.region_and_arena_at_with_mask(
+                file,
+                source,
+                callee[0],
+                cursor,
+                SIGNATURE_MASK,
+            )?;
             let call = in_call.then(|| region.call_by_callee(callee)).flatten();
             if call.is_some_and(|call| call.is_conversion || call.is_const_builtin) {
                 return None;
@@ -73,7 +85,8 @@ impl Semantics<'_> {
         selection: [u32; 2],
         scope_start: u32,
     ) -> Option<CallableView> {
-        let (region, arena) = self.region_and_arena_at(file, source, selection[0], None)?;
+        let (region, arena) =
+            self.region_and_arena_at_with_mask(file, source, selection[0], None, BINDING_MASK)?;
         let (id, _) = region.local_binding_at(selection, scope_start)?;
         let operand = region.local_type(id)?;
         if operand.mode != Mode::Variable {

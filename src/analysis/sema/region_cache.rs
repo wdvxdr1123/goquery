@@ -59,16 +59,6 @@ impl<'a> Semantics<'a> {
         self.arena.reset_local();
     }
 
-    pub(super) fn ensure_region(
-        &mut self,
-        file: &'a Path,
-        source: &str,
-        offset: u32,
-        cursor_offset: Option<usize>,
-    ) -> bool {
-        self.ensure_region_with_mask(file, source, offset, cursor_offset, RecordMask::ALL)
-    }
-
     pub(super) fn region_and_arena_at_with_mask(
         &mut self,
         file: &Path,
@@ -192,11 +182,13 @@ impl<'a> Semantics<'a> {
         file: &'a Path,
         source: &str,
         window: Option<std::ops::Range<usize>>,
+        mask: RecordMask,
         visit: impl FnMut(&mut super::RegionView<'_, 'a>),
     ) {
         self.visit_matching_file_regions(
             file,
             source,
+            mask,
             |[s, e]| {
                 window
                     .as_ref()
@@ -210,12 +202,14 @@ impl<'a> Semantics<'a> {
         &mut self,
         file: &'a Path,
         source: &str,
+        mask: RecordMask,
         mut include: impl FnMut([u32; 2]) -> bool,
         mut visit: impl FnMut(&mut super::RegionView<'_, 'a>),
     ) {
-        self.stream_matching_file_regions(
+        self.stream_matching_file_regions_with_mask(
             file,
             source,
+            mask,
             &mut include,
             |region, arena, decls, body, sig| {
                 let mut view = super::RegionView {
@@ -231,22 +225,6 @@ impl<'a> Semantics<'a> {
                 visit(&mut view);
             },
         );
-    }
-
-    pub(super) fn stream_matching_file_regions(
-        &mut self,
-        file: &'a Path,
-        source: &str,
-        include: &mut impl FnMut([u32; 2]) -> bool,
-        visit: impl FnMut(
-            &RegionInfo<'a>,
-            &mut TypeArena<'a>,
-            &mut DeclTable<'a>,
-            Option<(usize, &syntax::BlockTree)>,
-            Option<(usize, &syntax::Signature)>,
-        ),
-    ) {
-        self.stream_matching_file_regions_with_mask(file, source, RecordMask::ALL, include, visit);
     }
 
     pub(super) fn stream_matching_file_regions_with_mask(
@@ -360,17 +338,7 @@ impl<'a> Semantics<'a> {
         self.prepare_for_new_region();
     }
 
-    pub(super) fn build_function_region(
-        &mut self,
-        file: &'a Path,
-        source: &str,
-        sym: &'a IndexedSymbol,
-        cursor_offset: Option<usize>,
-    ) -> bool {
-        self.build_function_region_with_mask(file, source, sym, cursor_offset, RecordMask::ALL)
-    }
-
-    fn build_function_region_with_mask(
+    pub(super) fn build_function_region_with_mask(
         &mut self,
         file: &'a Path,
         source: &str,

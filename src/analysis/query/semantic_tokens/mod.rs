@@ -7,8 +7,8 @@ mod roles;
 use crate::analysis::query::Context;
 use crate::analysis::query::documentation::{self, DocLinkTarget};
 use crate::analysis::sema::{
-    DeclId, LocalDeclKind, MethodOrigin, PackageView, RegionView, SemanticObject, SymbolOrigin,
-    TypeForm, TypeInspector, TypeRef, TypeShape, VarKind, decl_object,
+    DeclId, LocalDeclKind, MethodOrigin, PackageView, RecordMask, RegionView, SemanticObject,
+    SymbolOrigin, TypeForm, TypeInspector, TypeRef, TypeShape, VarKind, decl_object,
     imported_name_in as imported_name, is_builtin_function as builtin_function,
     is_builtin_type as builtin_type, is_builtin_universe as builtin,
 };
@@ -149,7 +149,16 @@ impl<'a> Context<'a> {
         let mut printf_candidates = 0usize;
         let mut name_idx = 0usize;
         let mut region_error = None;
-        sema.visit_file_regions(file, source, window, |view| {
+        let token_mask = {
+            let base =
+                RecordMask::DEFS | RecordMask::USES | RecordMask::TYPES | RecordMask::SELECTIONS;
+            if has_potential_format {
+                base | RecordMask::CALLS
+            } else {
+                base
+            }
+        };
+        sema.visit_file_regions(file, source, window, token_mask, |view| {
             if region_error.is_some() {
                 return;
             }

@@ -8,7 +8,7 @@ use super::{Context, ReferenceTarget, SourceRange};
 use crate::analysis::resolve::MemberDescription;
 use crate::analysis::resolve::{self, NameProbe};
 use crate::analysis::sema::{
-    MemberDeclId, RegionMode, SemanticObject, SymbolOrigin, lexical_name_spans,
+    MemberDeclId, RecordMask, RegionMode, SemanticObject, SymbolOrigin, lexical_name_spans,
 };
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::{Lexer, MemberKind, TokenKind};
@@ -316,7 +316,7 @@ impl<'a> Context<'a> {
                 u32::try_from(span.end).unwrap_or(u32::MAX),
             ];
             if sema
-                .region_at(file, source, key[0], RegionMode::Full)
+                .region_at(file, source, key[0], RegionMode::Full, RecordMask::DEFS)
                 .and_then(|view| view.def_by_span(key))
                 .is_some()
             {
@@ -339,6 +339,7 @@ impl<'a> Context<'a> {
                     source,
                     ident.start as u32,
                     RegionMode::Prefix(ident.start),
+                    RecordMask::EMPTY,
                 )
                 .is_some_and(|view| view.is_range_blank([ident.start as u32, ident.end as u32]));
             if is_range_blank || blank_declaration(source, ident) {
@@ -518,6 +519,7 @@ impl<'a> Context<'a> {
                 doc.source(),
                 ident.start as u32,
                 RegionMode::Prefix(ident.start),
+                RecordMask::EMPTY,
             )
             .is_some_and(|view| view.is_local_defined_at(ident.start as u32, &spelling))
         {
@@ -617,6 +619,7 @@ impl<'a> Context<'a> {
                         source,
                         token.span.start as u32,
                         RegionMode::Prefix(token.span.start),
+                        RecordMask::EMPTY,
                     )
                     .is_some_and(|view| view.is_local_defined_at(token.span.start as u32, old_name))
                 });
