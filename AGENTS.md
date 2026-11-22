@@ -86,7 +86,10 @@ as the semantic reference, for editors and AI-assisted development.
   default to `didSave` only. Live diagnostics require
   `initializationOptions.diagnostics.onSave: false`. When the client
   supplies no file events (agent/shell edits), file watching (`fileWatch`, default
-  true) wakes a task with one coalesced pending flag and a 100 ms burst debounce.
+  true) wakes a task with a bounded coalesced path batch (256 deduplicated paths
+  before falling back to a full scan) and a sliding burst debounce (100 ms quiet,
+  500 ms max). Recent editor saves (128 entries, 2 s TTL, matched by disk stamp)
+  suppress redundant watcher echoes without hiding external post-save edits.
   There is no periodic/request-triggered disk polling or polling fallback.
   Registration/errors are logged; correcting config/system limits and restarting
   retries registration. Explicit rescan/overflow events trigger one reconciliation.

@@ -65,6 +65,8 @@ pub struct Workspace {
     pub(super) file_watch_excludes: std::sync::Arc<super::file_events::WatchExcludes>,
     pub(super) watch_signal: std::sync::Arc<tokio::sync::Notify>,
     pub(super) file_watch: Option<super::file_events::FileWatch>,
+    /// Bounded cache of recently saved editor files for suppressing watcher echoes.
+    pub(super) recent_editor_saves: super::file_events::RecentEditorSaves,
     pub(super) roots: Vec<PathBuf>,
     pub(super) folders: Vec<PathBuf>,
     pub(super) main_modules: std::collections::HashSet<PathBuf>,

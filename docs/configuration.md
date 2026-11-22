@@ -58,7 +58,14 @@ Automatic saves also send `didSave`. In Zed, set the top-level editor option
 `"autosave": "off"` to disable periodic or focus-triggered autosaves.
 `GOQUERY_DISABLE_DIAG` takes precedence over the trigger setting.
 
-File events wake a task with one coalesced pending flag and a 100 ms burst debounce.
+File events wake a task with a bounded coalesced batch (at most 256 deduplicated
+paths before falling back to a full bounded scan) and a sliding burst debounce
+(100 ms quiet window, capped at 500 ms). Regular file edits, creations and
+deletions reconcile only the reported paths; startup, overflow, explicit rescan,
+watcher error and directory creation/rename/removal events trigger the bounded
+structural walk. A bounded cache of recent editor saves (128 entries, 2 s TTL,
+matched by disk stamp) suppresses redundant watcher echoes after `didSave` while
+still picking up external post-save edits (such as formatters).
 There is no periodic scan, request-triggered poll or polling fallback. Errors are
 logged; correct the config/system limit and restart to retry registration. Some
 network/virtual filesystems silently omit events; these require editor file events
@@ -84,8 +91,9 @@ These options only control file-watcher registration, not indexing or disk-scan
 budgets. Removing them allows watch storage to grow with the workspace; operating
 system limits still apply. Linux limits are visible with
 `sysctl fs.inotify.max_user_watches fs.inotify.max_user_instances fs.inotify.max_queued_events`.
-They are system settings and goquery does not change them. No event-path queue or
-source cache is retained.
+They are system settings and goquery does not change them. At most 256 pending
+event paths are retained before coalescing into a full bounded scan, and no
+closed-file source cache is retained.
 Exclusion regexes match each ancestor directory prefix relative to the first
 covering workspace root; filenames are not matched. Matching is case-sensitive
 (`(?i)` overrides). Initial indexing and editor events are unchanged. Built-in

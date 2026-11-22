@@ -9,9 +9,11 @@
 //! editor `didChange` since the last sync), so unsaved editor edits stay
 //! authoritative.
 
+use super::file_events::WatchBatch;
 use super::{Workspace, discovery};
 use crate::index::DiskStamp;
 use std::collections::HashSet;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -22,7 +24,202 @@ const MAX_DISK_ENTRIES: usize = 20000;
 /// Recently checked non-indexable files remembered between reconciliations.
 const MAX_UNINDEXED_STAMPS: usize = 2048;
 
+fn is_manifest_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "go.mod" || name == "go.work")
+}
+
 impl Workspace {
+    /// Reconcile a drained native file-watch batch. Targeted file batches check
+    /// only the reported paths (suppressing recent editor-save echoes); directory
+    /// structure events, baseline scans, and overflows fall back to the bounded
+    /// structural walk. Returns `(changed_paths, used_full_rescan)`.
+    pub(crate) fn reconcile_watch_batch(&mut self, batch: WatchBatch) -> (Vec<PathBuf>, bool) {
+        match batch {
+            WatchBatch::None => (Vec::new(), false),
+            WatchBatch::FullRescan => (self.disk_changes(), true),
+            WatchBatch::Paths(paths) => match self.disk_changes_for_paths(paths) {
+                Some(changed) => (changed, false),
+                None => (self.disk_changes(), true),
+            },
+        }
+    }
+
+    /// Check only the reported file paths without walking the workspace tree.
+    /// Returns `None` when a path represents a directory change or the manifest
+    /// baseline has not been established yet, instructing the caller to run the
+    /// bounded structural walk instead.
+    fn disk_changes_for_paths(&mut self, paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+        if !self.manifest_baseline {
+            return None;
+        }
+        let scan_started = std::time::Instant::now();
+        let mut changed: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut suppressed_echoes = 0usize;
+
+        for path in paths {
+            if changed.len() >= MAX_DISK_CHANGES {
+                break;
+            }
+            if path.is_dir() {
+                if !self.file_watch_excluded(&path, true) {
+                    return None;
+                }
+                continue;
+            }
+            if self.file_watch_excluded(&path, false) {
+                continue;
+            }
+            let is_manifest = is_manifest_path(&path);
+            let is_go = path.extension().is_some_and(|ext| ext == "go");
+            if !is_manifest && !is_go {
+                if self.has_tracked_descendant(&path) {
+                    return None;
+                }
+                continue;
+            }
+
+            let current_stamp = DiskStamp::of(&path);
+            if let Some(stamp) = current_stamp
+                && self.recent_editor_saves.is_echo(&path, stamp)
+            {
+                suppressed_echoes += 1;
+                continue;
+            }
+
+            if is_manifest {
+                if self.in_watched_manifest_scope(&path)
+                    && self.manifest_stamps.get(&path).copied() != current_stamp
+                    && seen.insert(path.clone())
+                {
+                    changed.push(path);
+                }
+                continue;
+            }
+
+            // Clean open buffers reload from disk when their disk identity moves.
+            // Dirty buffers remain editor-owned.
+            if let Some(state) = self.open_state.get(&path)
+                && !state.dirty
+                && let Some(stamp) = current_stamp
+                && Some(stamp) != state.stamp
+                && let Some(source) = Self::read_source(&path)
+            {
+                self.open.insert(path.clone(), source);
+                if let Some(state) = self.open_state.get_mut(&path) {
+                    state.stamp = Some(stamp);
+                    state.external_reload = true;
+                }
+                if seen.insert(path.clone()) {
+                    changed.push(path.clone());
+                }
+            }
+
+            if let Some(stub) = self.files.get(&path) {
+                if self.disk_change_scope(&path)
+                    && current_stamp != stub.stamp
+                    && seen.insert(path.clone())
+                {
+                    changed.push(path);
+                }
+            } else if let Some(stamp) = current_stamp
+                && self.discoverable(&path)
+                && !self.in_unselected_nested_module(&path, false)
+            {
+                if self.unindexed_stamps.get(&path) == Some(&stamp) {
+                    continue;
+                }
+                if self.indexed_file(&path).is_some() {
+                    if seen.insert(path.clone()) {
+                        changed.push(path);
+                    }
+                } else {
+                    if self.unindexed_stamps.len() >= MAX_UNINDEXED_STAMPS {
+                        self.unindexed_stamps.clear();
+                    }
+                    self.unindexed_stamps.insert(path, stamp);
+                }
+            }
+        }
+
+        if self.trace.edits {
+            if !changed.is_empty() {
+                eprintln!(
+                    "disk reconciliation (targeted): {} changed path(s) in {} ms, first {:?}",
+                    changed.len(),
+                    scan_started.elapsed().as_millis(),
+                    changed.iter().take(5).collect::<Vec<_>>()
+                );
+            } else if suppressed_echoes > 0 {
+                eprintln!(
+                    "disk reconciliation (targeted): suppressed {suppressed_echoes} editor save echo(es)"
+                );
+            }
+        }
+        Some(changed)
+    }
+
+    /// True when `dir` is an ancestor of any indexed file, tracked manifest, or
+    /// open document. Distinguishes a deleted/renamed directory from a transient
+    /// non-Go temp file (such as an editor atomic-save `.tmp` file).
+    fn has_tracked_descendant(&self, dir: &Path) -> bool {
+        if self
+            .files
+            .range::<Path, _>((Bound::Included(dir), Bound::Unbounded))
+            .next()
+            .is_some_and(|(path, _)| path != dir && path.starts_with(dir))
+        {
+            return true;
+        }
+        self.manifest_stamps
+            .keys()
+            .any(|path| path != dir && path.starts_with(dir))
+            || self
+                .open_state
+                .keys()
+                .any(|path| path != dir && path.starts_with(dir))
+    }
+
+    fn in_watched_manifest_scope(&self, path: &Path) -> bool {
+        if self.manifest_stamps.contains_key(path) {
+            return true;
+        }
+        self.roots.iter().any(|root| {
+            path.strip_prefix(root).ok().is_some_and(|relative| {
+                relative.parent().is_none_or(|parent| {
+                    parent
+                        .components()
+                        .all(|part| !discovery::ignored_directory(part.as_os_str()))
+                })
+            })
+        }) && !self.in_unselected_nested_module(path, true)
+    }
+
+    /// Mirrors the WalkDir filter in `disk_changes`: directories under a nested
+    /// unselected `go.mod` are not traversed. When `allow_module_root_manifest`
+    /// is true, the nested module's own `go.mod` itself stays eligible.
+    fn in_unselected_nested_module(&self, file: &Path, allow_module_root_manifest: bool) -> bool {
+        let Some(root) = self.roots.iter().find(|root| file.starts_with(root)) else {
+            return false;
+        };
+        let mut dir = file.parent();
+        if allow_module_root_manifest {
+            dir = dir.and_then(Path::parent);
+        }
+        while let Some(current) = dir {
+            if current == root || !current.starts_with(root) {
+                break;
+            }
+            if !self.modules.contains_key(current) && current.join("go.mod").is_file() {
+                return true;
+            }
+            dir = current.parent();
+        }
+        false
+    }
+
     /// Detect direct disk edits without any client notification. Returns changed,
     /// created and deleted paths (Go files and module manifests) in a bounded
     /// batch; callers apply them as `DiskChanges`.

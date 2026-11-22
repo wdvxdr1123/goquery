@@ -26,6 +26,10 @@ use tower_lsp::lsp_types::request::{
 const WATCHED_FILES_REGISTRATION_ID: &str = "goquery-watched-files";
 const MAX_PENDING_DEPENDENCY_DIAGNOSTICS: usize = 8;
 const DEPENDENCY_OPEN_DIAGNOSTIC_DELAY: Duration = Duration::from_secs(1);
+/// Quiet window after the last filesystem event before reconciling a burst.
+const WATCH_DEBOUNCE_QUIET: Duration = Duration::from_millis(100);
+/// Hard cap on burst deferral so continuous disk churn cannot starve updates.
+const WATCH_DEBOUNCE_MAX: Duration = Duration::from_millis(500);
 
 pub(super) struct Backend {
     client: tower_lsp::Client,
@@ -153,8 +157,8 @@ impl Backend {
         }
     }
 
-    /// Reconcile only after a filesystem notification. Notify retains one permit;
-    /// the callback retains one dirty flag, so bursts cannot build a path queue.
+    /// Reconcile only after a filesystem notification. Notify retains one permit
+    /// and a bounded path batch; bursts settle behind a sliding quiet window.
     async fn start_file_watcher(&self) {
         let Ok(Some(signal)) = self
             .workspace
@@ -175,14 +179,28 @@ impl Backend {
         tokio::spawn(async move {
             loop {
                 signal.notified().await;
-                // One debounce per event burst; idle workspaces have no timer.
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // Sliding quiet debounce per event burst, capped so continuous
+                // churn cannot starve updates; idle workspaces have no timer.
+                let max_deadline = Instant::now() + WATCH_DEBOUNCE_MAX;
+                loop {
+                    let quiet_deadline = (Instant::now() + WATCH_DEBOUNCE_QUIET).min(max_deadline);
+                    if tokio::time::timeout_at(quiet_deadline, signal.notified())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if Instant::now() >= max_deadline {
+                        break;
+                    }
+                }
                 let updates = workspace
                     .run(move |workspace| {
-                        if !workspace.take_file_changes() {
+                        let batch = workspace.take_file_changes();
+                        if batch.is_empty() {
                             return Vec::new();
                         }
-                        let changed = workspace.disk_changes();
+                        let (changed, full_rescan) = workspace.reconcile_watch_batch(batch);
                         let affected = if changed.is_empty() {
                             Vec::new()
                         } else {
@@ -198,7 +216,9 @@ impl Backend {
                             workspace.confirm_disk_paths(&confirm);
                             affected
                         };
-                        workspace.refresh_file_watch(true);
+                        if full_rescan {
+                            workspace.refresh_file_watch(true);
+                        }
                         if diagnostics_enabled {
                             diagnostics_values(workspace, &affected, DiagnosticTrigger::DiskChange)
                         } else {

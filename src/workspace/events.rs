@@ -311,13 +311,24 @@ impl Workspace {
                 diagnostics
             }
             WorkspaceEvent::Save(file) => {
+                let stamp = index::DiskStamp::of(&file);
+                // If an external tool (e.g. a formatter) already rewrote the
+                // file to a different length before `didSave` ran, do not treat
+                // that foreign disk state as an echo of the editor buffer.
+                let open_matches_len = self.open.get(&file).is_none_or(|source| {
+                    stamp.is_some_and(|stamp| stamp.len == source.len() as u64)
+                });
+                if open_matches_len && let Some(stamp) = stamp {
+                    self.recent_editor_saves.record(file.clone(), stamp);
+                }
                 if let Some(state) = self.open_state.get_mut(&file) {
                     state.dirty = false;
-                    state.stamp = index::DiskStamp::of(&file);
+                    state.stamp = if open_matches_len { stamp } else { None };
                     state.external_reload = false;
                 }
                 if modules::configuration(&file) {
                     self.refresh_modules(std::slice::from_ref(&file));
+                    self.confirm_disk_paths(std::slice::from_ref(&file));
                     self.all_open_documents()
                 } else {
                     let previous = self.files.get(&file).map(declaration_snapshot);

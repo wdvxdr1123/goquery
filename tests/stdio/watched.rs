@@ -10,6 +10,7 @@ use std::time::Duration;
 pub fn run_all() {
     check_dynamic_watched_files();
     check_direct_disk_file_watch();
+    check_save_echo_and_targeted_watch_reconciliation();
     check_nested_module_and_sema_features();
     check_watch_limits_and_invalid_regex();
     check_pipelined_registration();
@@ -1713,4 +1714,186 @@ fn check_pipelined_registration() {
     pipelined.reply(&re_registration);
 
     pipelined.shutdown();
+}
+
+fn check_save_echo_and_targeted_watch_reconciliation() {
+    // 1. Direct and atomic editor saves (`didSave`) suppress their matching OS
+    //    watcher echoes without triggering a redundant disk reconciliation or
+    //    full-tree walk.
+    let root = TempDir::from_fixture("save-echo", "tests/fixtures/watched-files");
+    let mut cmd = goquery_command();
+    cmd.stderr(Stdio::piped())
+        .env("GOQUERY_TRACE_EDITS", "1")
+        .env(
+            "GOMODCACHE",
+            std::env::temp_dir().join("goquery-save-echo-modcache"),
+        );
+    let mut server = TestServer::from_command(cmd, true);
+
+    let root_uri = root.dir_uri();
+    server.initialize_ok(json!({
+        "processId": std::process::id(),
+        "rootUri": root_uri,
+        "workspaceFolders": [{"uri": root_uri, "name": "save-echo"}],
+        "capabilities": {"textDocument": {}},
+        "initializationOptions": {
+            "goroot": "",
+            "fileWatch": true,
+            "diagnostics": {"onSave": true},
+        },
+    }));
+
+    let lib = root.read("lib/lib.go");
+    let lib_uri = root.uri("lib/lib.go");
+    server.did_open(&lib_uri, &lib);
+    // Let the initial startup baseline reconciliation finish.
+    let barrier = server.document_symbol(&lib_uri);
+    assert!(barrier.get("result").is_some(), "{barrier}");
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Direct editor save: write to disk + didChange + didSave.
+    let direct_saved = format!("{lib}\nfunc DirectSavedEcho() int {{ return 1 }}\n");
+    server.did_change(&lib_uri, 2, &direct_saved);
+    root.write("lib/lib.go", &direct_saved);
+    server.did_save(&lib_uri);
+    let reply = server.workspace_symbol("DirectSavedEcho");
+    assert!(
+        reply["result"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|i| i["name"] == "DirectSavedEcho")),
+        "direct save not indexed: {reply}"
+    );
+    // Wait past the quiet debounce window so any unsuppressed echo would fire.
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Atomic editor save: write temp file and rename over lib/lib.go + didSave.
+    let atomic_saved = format!("{direct_saved}\nfunc AtomicSavedEcho() int {{ return 2 }}\n");
+    server.did_change(&lib_uri, 3, &atomic_saved);
+    let tmp_path = root.write("lib/lib.go.tmp", &atomic_saved);
+    let lib_path = root.join("lib/lib.go");
+    std::fs::rename(&tmp_path, &lib_path).expect("atomic rename over lib.go");
+    server.did_save(&lib_uri);
+    let reply = server.workspace_symbol("AtomicSavedEcho");
+    assert!(
+        reply["result"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|i| i["name"] == "AtomicSavedEcho")),
+        "atomic save not indexed: {reply}"
+    );
+    std::thread::sleep(Duration::from_millis(250));
+
+    let save_only_log = server.shutdown_with_stderr();
+    assert!(
+        !save_only_log.contains("workspace edit: disk changes"),
+        "editor save echoes should not trigger DiskChanges reconciliation:\n{save_only_log}"
+    );
+    assert!(
+        save_only_log.contains("suppressed") && save_only_log.contains("editor save echo"),
+        "expected targeted save-echo suppression trace:\n{save_only_log}"
+    );
+
+    // 2. An external post-save rewrite (e.g. gofmt) within the save-echo TTL
+    //    changes the disk stamp and must still refresh via targeted
+    //    reconciliation, and a multi-file burst settles behind sliding debounce.
+    let root2 = TempDir::from_fixture("post-save-ext", "tests/fixtures/watched-files");
+    let mut cmd2 = goquery_command();
+    cmd2.stderr(Stdio::piped())
+        .env("GOQUERY_TRACE_EDITS", "1")
+        .env(
+            "GOMODCACHE",
+            std::env::temp_dir().join("goquery-post-save-modcache"),
+        );
+    let mut server2 = TestServer::from_command(cmd2, true);
+    let root2_uri = root2.dir_uri();
+    server2.initialize_ok(json!({
+        "processId": std::process::id(),
+        "rootUri": root2_uri,
+        "workspaceFolders": [{"uri": root2_uri, "name": "post-save"}],
+        "capabilities": {"textDocument": {}},
+        "initializationOptions": {
+            "goroot": "",
+            "fileWatch": true,
+            "diagnostics": {"onSave": false},
+        },
+    }));
+
+    let lib2 = root2.read("lib/lib.go");
+    let lib2_uri = root2.uri("lib/lib.go");
+    server2.did_open(&lib2_uri, &lib2);
+    let barrier2 = server2.document_symbol(&lib2_uri);
+    assert!(barrier2.get("result").is_some(), "{barrier2}");
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Editor saves first (confirmed via barrier), then an external formatter
+    // rewrites the same file immediately (well within the 2 s TTL).
+    let edited = format!("{lib2}\nfunc EditorSavedFirst() int {{ return 1 }}\n");
+    server2.did_change(&lib2_uri, 2, &edited);
+    root2.write("lib/lib.go", &edited);
+    server2.did_save(&lib2_uri);
+    let reply = server2.workspace_symbol("EditorSavedFirst");
+    assert!(
+        reply["result"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|i| i["name"] == "EditorSavedFirst")),
+        "editor save not indexed before external rewrite: {reply}"
+    );
+    let formatted = format!("{edited}\nfunc ExternalFormatterAdded() int {{ return 2 }}\n");
+    root2.write("lib/lib.go", &formatted);
+    server2.wait_workspace_symbol(
+        "ExternalFormatterAdded",
+        Duration::from_secs(3),
+        |reply| {
+            reply["result"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["name"] == "ExternalFormatterAdded"))
+        },
+        "external post-save edit was wrongly suppressed",
+    );
+
+    // Even when an external rewrite races ahead of `didSave` processing on the
+    // worker, the mismatched disk length prevents false echo suppression.
+    let edited_racy = format!("{formatted}\nfunc EditorSavedRacy() int {{ return 3 }}\n");
+    server2.did_change(&lib2_uri, 3, &edited_racy);
+    root2.write("lib/lib.go", &edited_racy);
+    server2.did_save(&lib2_uri);
+    let racy_formatted = format!("{edited_racy}\nfunc RacyFormatterAdded() int {{ return 4 }}\n");
+    root2.write("lib/lib.go", &racy_formatted);
+    server2.wait_workspace_symbol(
+        "RacyFormatterAdded",
+        Duration::from_secs(3),
+        |reply| {
+            reply["result"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["name"] == "RacyFormatterAdded"))
+        },
+        "racy post-save external edit was wrongly suppressed",
+    );
+
+    // Burst across multiple files spaced 30 ms apart settles and indexes all.
+    for (name, sym) in [
+        ("lib/burst1.go", "BurstAlpha"),
+        ("lib/burst2.go", "BurstBeta"),
+        ("lib/burst3.go", "BurstGamma"),
+    ] {
+        root2.write(name, format!("package lib\nfunc {sym}() {{}}\n"));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    for sym in ["BurstAlpha", "BurstBeta", "BurstGamma"] {
+        server2.wait_workspace_symbol(
+            sym,
+            Duration::from_secs(3),
+            |reply| {
+                reply["result"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|i| i["name"] == sym))
+            },
+            &format!("burst symbol {sym} not indexed"),
+        );
+    }
+
+    let ext_log = server2.shutdown_with_stderr();
+    assert!(
+        ext_log.contains("disk reconciliation (targeted):"),
+        "expected targeted disk reconciliation for file edits:\n{ext_log}"
+    );
 }
