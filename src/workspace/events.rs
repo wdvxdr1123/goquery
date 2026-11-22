@@ -50,13 +50,13 @@ fn declaration_snapshot(stub: &IndexedFile) -> DeclarationSnapshot {
         let mut signatures: Vec<(String, u64)> = stub
             .symbols
             .iter()
-            .map(|symbol| (symbol.name.clone(), symbol.digest))
+            .map(|symbol| (symbol.name.as_str().to_owned(), symbol.digest))
             .collect();
         signatures.sort_unstable();
         signatures
     });
     DeclarationSnapshot {
-        package: stub.package.clone(),
+        package: stub.package.as_str().to_owned(),
         fingerprint: stub_declarations_fingerprint(stub),
         signatures,
     }
@@ -476,7 +476,7 @@ impl Workspace {
                 }) && stub
                     .imports
                     .iter()
-                    .any(|import| imports.contains(&import.path))
+                    .any(|import| imports.contains(import.path.as_str()))
             }) {
                 secondary.push(file.clone());
             }

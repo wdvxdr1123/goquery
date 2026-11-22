@@ -76,7 +76,7 @@ fn inline_structs(source: &str) -> Vec<InlineStruct> {
             .filter(|member| member.container == root && member.symbol.kind == MemberKind::Field)
             .map(|member| {
                 (
-                    member.symbol.name,
+                    member.symbol.name.into(),
                     start + member.selection.start..start + member.selection.end,
                 )
             })

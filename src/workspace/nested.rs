@@ -80,7 +80,11 @@ impl Workspace {
                     && Some(stub.package.as_str()) == package
                     && (path.as_path() == file || crate::workspace::production_file(path))
             })
-            .flat_map(|(_, stub)| stub.imports.iter().map(|import| import.path.clone()))
+            .flat_map(|(_, stub)| {
+                stub.imports
+                    .iter()
+                    .map(|import| import.path.as_str().to_owned())
+            })
             .collect();
         let mut limited = false;
         while let Some(import) = queue.pop_front() {
@@ -183,7 +187,11 @@ impl Workspace {
         let mut limited = false;
         for path in paths {
             if let Some(stub) = self.files.get(&path) {
-                imports.extend(stub.imports.iter().map(|import| import.path.clone()));
+                imports.extend(
+                    stub.imports
+                        .iter()
+                        .map(|import| import.path.as_str().to_owned()),
+                );
                 continue;
             }
             if self.nested_files.len() >= MAX_NESTED_FILES {
@@ -201,7 +209,11 @@ impl Workspace {
                 continue;
             };
             self.nested_bytes += source.len();
-            imports.extend(stub.imports.iter().map(|import| import.path.clone()));
+            imports.extend(
+                stub.imports
+                    .iter()
+                    .map(|import| import.path.as_str().to_owned()),
+            );
             self.files.insert(path.clone(), stub);
             // Additional-view files never participate in main-view scans.
             self.detached.insert(path.clone());

@@ -60,7 +60,10 @@ impl<F: FnMut(AggregateMember, bool)> Sink<'_, F> {
         self.name_bytes -= name.len();
         (self.visit)(
             AggregateMember {
-                symbol: MemberName { name, kind },
+                symbol: MemberName {
+                    name: name.into(),
+                    kind,
+                },
                 selection,
                 annotation,
                 container,

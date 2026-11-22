@@ -84,7 +84,7 @@ fn import_sites<'a>(context: &Context<'a>, source: &str) -> Vec<ImportSite<'a>> 
     let imports = workspace
         .files
         .get(file)
-        .map_or(&[][..], |stub| stub.imports.as_slice());
+        .map_or(&[][..], |stub| &stub.imports);
     for (site, import) in sites.iter_mut().zip(imports) {
         site.import_path = &import.path;
         if let Some(alias) = &site.alias

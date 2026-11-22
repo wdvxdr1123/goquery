@@ -158,12 +158,14 @@ impl Workspace {
 
     /// Canonicalize only SDK-owned imports. std and cmd have separate vendor
     /// copies; ordinary modules retain independent module identities.
-    pub(crate) fn sdk_import_identity(&self, file: &Path, import: &mut String) {
+    pub(crate) fn sdk_import_identity(&self, file: &Path, import: &mut crate::syntax::CompactStr) {
         match self.sdk_owner(file) {
-            Some("cmd") if self.sdk_cmd_vendor.contains(import) => {
-                import.insert_str(0, "cmd/vendor/")
+            Some("cmd") if self.sdk_cmd_vendor.contains(import.as_str()) => {
+                *import = format!("cmd/vendor/{import}").into();
             }
-            Some("std") if self.sdk_vendor.contains(import) => import.insert_str(0, "vendor/"),
+            Some("std") if self.sdk_vendor.contains(import.as_str()) => {
+                *import = format!("vendor/{import}").into();
+            }
             _ => {}
         }
     }

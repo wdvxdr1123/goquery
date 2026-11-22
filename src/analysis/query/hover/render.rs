@@ -43,7 +43,7 @@ fn import_resolves(workspace: &Workspace, alias_file: &Path, alias: &str) -> boo
     let mut directories = Vec::new();
     for (root, module) in &workspace.modules {
         let suffix = if module == "std" {
-            Some(import.path.clone())
+            Some(import.path.as_str().to_owned())
         } else if import.path == *module {
             Some(String::new())
         } else {
@@ -1345,5 +1345,5 @@ pub(super) fn package_name(workspace: &Workspace, file: &Path) -> String {
     workspace
         .files
         .get(file)
-        .map_or_else(String::new, |stub| stub.package.clone())
+        .map_or_else(String::new, |stub| stub.package.as_str().to_owned())
 }

@@ -81,9 +81,12 @@ impl Parser<'_> {
                 None => ImportName::Package,
                 Some(".") => ImportName::Dot,
                 Some("_") => ImportName::Blank,
-                Some(alias) => ImportName::Alias(alias.to_owned()),
+                Some(alias) => ImportName::Alias(alias.into()),
             };
-            self.result.imports.push(Import { name, path });
+            self.result.imports.push(Import {
+                name,
+                path: path.into(),
+            });
         }
     }
 
@@ -149,7 +152,7 @@ impl Parser<'_> {
             SymbolKind::Function
         };
         self.result.symbols.push(Symbol {
-            name: self.spelling(&name).to_owned(),
+            name: self.spelling(&name).into(),
             kind,
             generic,
             alias: false,
@@ -233,7 +236,7 @@ impl Parser<'_> {
             };
             for name in names {
                 self.result.symbols.push(Symbol {
-                    name: self.spelling(&name).to_owned(),
+                    name: self.spelling(&name).into(),
                     kind,
                     generic: facts.generic,
                     alias: facts.alias,

@@ -165,10 +165,7 @@ impl<'a, View> Context<'a, View> {
     }
 
     pub(crate) fn file_symbols(&self, file: &Path) -> Option<&'a [crate::index::IndexedSymbol]> {
-        self.workspace
-            .files
-            .get(file)
-            .map(|file| file.symbols.as_slice())
+        self.workspace.files.get(file).map(|file| &*file.symbols)
     }
 
     pub(crate) fn trace_candidates(&self, query: &str, count: usize) {

@@ -22,7 +22,7 @@ pub(super) fn file_symbol_iter_in_view<'a>(
     let imports = workspace
         .files
         .get(file)
-        .map_or(&[][..], |stub| stub.imports.as_slice());
+        .map_or(&[][..], |stub| &stub.imports);
     let aliases: Vec<_> = imports
         .iter()
         .filter(|import| !import.is_dot() && !import.is_blank())
@@ -74,7 +74,7 @@ pub(super) fn unqualified_lookup_in_view<'a>(
     let imports = workspace
         .files
         .get(file)
-        .map_or(&[][..], |stub| stub.imports.as_slice());
+        .map_or(&[][..], |stub| &stub.imports);
     if imports.iter().any(|import| {
         !import.is_dot() && !import.is_blank() && view.import_name(file, import) == Some(name)
     }) {

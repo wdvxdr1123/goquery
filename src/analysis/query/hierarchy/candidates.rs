@@ -1186,7 +1186,7 @@ impl<'a> Candidates<'a> {
                 .target
                 .iter()
                 .map(|target| target.name.as_str())
-                .chain(info.embedded.iter().map(String::as_str))
+                .chain(info.embedded.iter().map(crate::syntax::CompactStr::as_str))
             {
                 if name.contains('[') || info.target.as_ref().is_some_and(|target| target.generic) {
                     return true;
@@ -1258,7 +1258,7 @@ impl<'a> Candidates<'a> {
                 .target
                 .iter()
                 .map(|target| target.name.as_str())
-                .chain(info.embedded.iter().map(String::as_str))
+                .chain(info.embedded.iter().map(crate::syntax::CompactStr::as_str))
             {
                 // Generic bindings and opaque type spellings cannot establish
                 // a negative proof from declaration identities alone.
@@ -1405,7 +1405,7 @@ fn named_root_candidate(spelling: &str) -> Option<&str> {
     Some(text[..root_end].trim_end())
 }
 
-fn name_mask(names: &[String], required: &[&str]) -> u64 {
+fn name_mask(names: &[crate::syntax::CompactStr], required: &[&str]) -> u64 {
     let full = if required.len() >= 64 {
         u64::MAX
     } else {
@@ -1584,7 +1584,7 @@ mod tests {
             .type_relations(file, sym, supers)
             .unwrap()
             .into_iter()
-            .map(|target| target.symbol.name.clone())
+            .map(|target| target.symbol.name.as_str().to_owned())
             .collect();
         names.sort();
         names

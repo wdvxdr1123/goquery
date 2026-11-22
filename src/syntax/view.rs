@@ -400,7 +400,7 @@ impl Scan<'_, '_> {
                 } else if &self.source[token.span.clone()] == "_" {
                     ImportName::Blank
                 } else {
-                    ImportName::Alias(self.source[token.span.clone()].to_owned())
+                    ImportName::Alias(self.source[token.span.clone()].into())
                 };
                 index += 1;
             }

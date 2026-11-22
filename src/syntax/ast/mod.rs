@@ -5,7 +5,7 @@ pub(crate) mod signature;
 pub(crate) mod statement;
 pub(crate) mod types;
 
-pub use declarations::{AggregateMember, Import, ImportName, MemberKind, MemberName};
+pub use declarations::{AggregateMember, CompactStr, Import, ImportName, MemberKind, MemberName};
 pub use declarations::{Stub, Symbol, SymbolKind, TypeConstructor, TypeInfo, TypeTarget};
 pub use expression::{Diagnostic, Expr, ExprId, ExprKind, ExpressionTree};
 pub use signature::{Parameter, Signature};

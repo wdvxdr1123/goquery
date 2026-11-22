@@ -331,7 +331,7 @@ fn check_declarations(
             };
             Declaration {
                 kind: kind.to_owned(),
-                name: symbol.name.clone(),
+                name: symbol.name.as_str().to_owned(),
                 start: symbol.range.start,
                 end: symbol.range.end,
                 name_start: symbol.selection.start,

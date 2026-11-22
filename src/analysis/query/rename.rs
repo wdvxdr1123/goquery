@@ -1079,7 +1079,7 @@ impl<'a> Context<'a> {
             let Some(source) = workspace.source(file) else {
                 continue;
             };
-            if !source.contains(&symbol.name) {
+            if !source.contains(symbol.name.as_str()) {
                 continue;
             }
             let map = SourceMap::new(&source);
@@ -1190,7 +1190,7 @@ impl<'a> Context<'a> {
             let reference_position = position_text(workspace, &edit.file, edit.range.start)?;
             let package = workspace
                 .import_path(&edit.file)
-                .unwrap_or_else(|| stub.package.clone());
+                .unwrap_or_else(|| stub.package.as_str().to_owned());
             return Err((
                 0,
                 format!(
@@ -1327,7 +1327,7 @@ impl<'a> Context<'a> {
                 } else {
                     return Ok(Vec::new());
                 };
-                (file.clone(), symbol.name.clone(), mode, None)
+                (file.clone(), symbol.name.as_str().to_owned(), mode, None)
             }
             Target::Member(key) => {
                 let Some(member) = key.resolve(workspace) else {
@@ -1617,7 +1617,7 @@ fn finalize(mut edits: Vec<RenameEdit>) -> Vec<RenameEdit> {
 
 fn target_name(source: &str, target: &Target) -> String {
     match target {
-        Target::Global { symbol, .. } => symbol.name.clone(),
+        Target::Global { symbol, .. } => symbol.name.as_str().to_owned(),
         Target::Member(member) => member.name.clone(),
         Target::Local { selection, .. } => source[selection.clone()].to_owned(),
         Target::Import { name, .. } => name.clone(),

@@ -118,7 +118,7 @@ fn function_symbol(
     if !signature.diagnostics.is_empty() {
         return None;
     }
-    let mut name = symbol.name.clone();
+    let mut name = symbol.name.as_str().to_owned();
     if method {
         // gopls prepends the receiver type expression: "(RecvExprString).Name".
         let receiver = signature.receiver.first()?;
@@ -167,7 +167,7 @@ fn type_symbol(
     let span = type_start..type_start + prefix.span.end;
     let details = type_details(source, map, &span, budget, 0)?;
     Some(DocumentSymbol {
-        name: symbol.name.clone(),
+        name: symbol.name.as_str().to_owned(),
         kind: details.kind,
         detail: details.detail,
         range: source_range(map, &declaration)?,
@@ -197,7 +197,7 @@ fn value_symbol(
         None => (String::new(), Vec::new()),
     };
     Some(DocumentSymbol {
-        name: symbol.name.clone(),
+        name: symbol.name.as_str().to_owned(),
         kind: if constant {
             DocumentSymbolKind::Constant
         } else {

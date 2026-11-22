@@ -1,9 +1,17 @@
 //! Extracts shallow named embeddings with bounded per-member token storage.
 mod named;
 mod search;
-use crate::syntax::ast::declarations::{TypeConstructor, TypeInfo};
+use crate::syntax::ast::declarations::{CompactStr, MemberName, TypeConstructor, TypeInfo};
 use crate::syntax::lexer::Lexer;
 use crate::syntax::token::{Token, TokenKind};
+
+struct ScannedTypeInfo {
+    constructor: TypeConstructor,
+    embeddings_complete: bool,
+    direct_methods_mask: u64,
+    embedded: Vec<CompactStr>,
+    members: Vec<CompactStr>,
+}
 
 pub(super) fn type_info(
     source: &str,
@@ -22,9 +30,9 @@ pub(super) fn type_info(
             embeddings_complete: true,
             direct_methods_mask: 0,
             target: Some(target),
-            embedded: Vec::new(),
-            members: Vec::new(),
-            search_members: Vec::new(),
+            embedded: Box::default(),
+            members: Box::default(),
+            search_members: Box::default(),
         }));
     }
     let (offset, constructor) = match constructor {
@@ -46,19 +54,14 @@ pub(super) fn type_info(
     // Type arguments affect member types, not their declaration identities.
     let scanned = scan(&source[offset..]);
     let semantic = scanned.is_some();
-    let mut info = scanned.unwrap_or_else(|| {
-        Box::new(TypeInfo {
-            parameter_end,
-            constructor,
-            embeddings_complete: false,
-            direct_methods_mask: 0,
-            target: None,
-            embedded: Vec::new(),
-            members: Vec::new(),
-            search_members: Vec::new(),
-        })
+    let mut info = scanned.unwrap_or(ScannedTypeInfo {
+        constructor,
+        embeddings_complete: false,
+        direct_methods_mask: 0,
+        embedded: Vec::new(),
+        members: Vec::new(),
     });
-    info.parameter_end = parameter_end;
+    let mut search_members: Vec<MemberName> = Vec::new();
     search::walk(source, offset, "", 0, &mut |member, direct| {
         if semantic
             && member.container == offset
@@ -68,13 +71,22 @@ pub(super) fn type_info(
             // The shallow scanner treats brackets as opaque. Recover the
             // embedded identity without retaining an argument syntax tree.
             info.members.retain(|name| *name != field);
-            info.embedded.push(embedding);
+            info.embedded.push(embedding.into());
         }
         if !direct || info.members.is_empty() {
-            info.search_members.push(member.symbol);
+            search_members.push(member.symbol);
         }
     });
-    Some(info)
+    Some(Box::new(TypeInfo {
+        parameter_end,
+        constructor: info.constructor,
+        embeddings_complete: info.embeddings_complete,
+        direct_methods_mask: info.direct_methods_mask,
+        target: None,
+        embedded: info.embedded.into_boxed_slice(),
+        members: info.members.into_boxed_slice(),
+        search_members: search_members.into_boxed_slice(),
+    }))
 }
 
 fn generic_embedding(source: &str) -> Option<(String, String)> {
@@ -149,7 +161,7 @@ pub fn type_parameter_end(source: &str) -> Option<usize> {
     named::parameter_end(source)
 }
 
-fn scan(source: &str) -> Option<Box<TypeInfo>> {
+fn scan(source: &str) -> Option<ScannedTypeInfo> {
     let mut tokens = Lexer::new(source).peekable();
     // Generic parameter identities require substitution-aware type resolution.
     if tokens.peek()?.kind == TokenKind::LBrack {
@@ -161,8 +173,8 @@ fn scan(source: &str) -> Option<Box<TypeInfo>> {
     {
         return None;
     }
-    let mut embedded = Vec::new();
-    let mut members = Vec::new();
+    let mut embedded: Vec<CompactStr> = Vec::new();
+    let mut members: Vec<CompactStr> = Vec::new();
     let mut names: Vec<Token> = Vec::new();
     let mut leading = true;
     let mut expect_name = true;
@@ -180,7 +192,7 @@ fn scan(source: &str) -> Option<Box<TypeInfo>> {
         if depth == 0 && matches!(token.kind, TokenKind::Semicolon | TokenKind::RBrace) {
             complete &= !opaque || method || explicit_field;
             if !opaque && let Some(name) = embedded_name(source, &member) {
-                embedded.push(name);
+                embedded.push(name.into());
             } else {
                 if method && names.len() == 1 {
                     let name = &source[names[0].span.clone()];
@@ -191,7 +203,7 @@ fn scan(source: &str) -> Option<Box<TypeInfo>> {
                 members.extend(
                     names
                         .drain(..)
-                        .map(|token: Token| source[token.span].to_owned()),
+                        .map(|token: Token| CompactStr::from(&source[token.span])),
                 );
             }
             names.clear();
@@ -250,8 +262,7 @@ fn scan(source: &str) -> Option<Box<TypeInfo>> {
             opaque = true;
         }
     }
-    Some(Box::new(TypeInfo {
-        parameter_end: 0,
+    Some(ScannedTypeInfo {
         constructor: if kind == TokenKind::Interface {
             TypeConstructor::Interface
         } else {
@@ -259,11 +270,9 @@ fn scan(source: &str) -> Option<Box<TypeInfo>> {
         },
         embeddings_complete: complete && closed,
         direct_methods_mask: if closed { direct_methods_mask } else { 0 },
-        target: None,
         embedded,
         members,
-        search_members: Vec::new(),
-    }))
+    })
 }
 
 fn field_type_start(kind: TokenKind) -> bool {

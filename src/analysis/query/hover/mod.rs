@@ -324,7 +324,7 @@ fn promoted_method(
     let outer = promotion.outer?;
     Some(PromotedMethod {
         suffix: format!(" // through {}", promotion.through.join(", ")),
-        method_name: method.name.clone(),
+        method_name: method.name.as_str().to_owned(),
         outer_file: outer.file.to_path_buf(),
         outer_start: outer.symbol.start,
     })

@@ -131,7 +131,7 @@ pub(super) fn qualifier(
                         && !import.is_blank()
                         && doc.resolver().import_name(file, import) == Some(&name)
                 })?;
-                (name, import.path.clone(), dir)
+                (name, import.path.as_str().to_owned(), dir)
             }
             None => {
                 let stub = doc.workspace().files.get(file)?;
@@ -140,7 +140,7 @@ pub(super) fn qualifier(
                         && !import.is_blank()
                         && doc.resolver().import_name(file, import) == Some(&name)
                 })?;
-                (name, import.path.clone(), None)
+                (name, import.path.as_str().to_owned(), None)
             }
         }
     };
@@ -374,7 +374,7 @@ fn footer(context: &Context<'_>, file: &Path) -> Option<String> {
         if let Some(path) = workspace.import_path(file) {
             attrs.push(("Package path", format!("{path}_test")));
         } else {
-            attrs.push(("Package path", package.clone()));
+            attrs.push(("Package path", package.as_str().to_owned()));
         }
     } else if let Some(path) = workspace.import_path(file) {
         attrs.push(("Package path", path));

@@ -404,7 +404,7 @@ impl PendingImports {
             }
             self.edges -= 1;
             self.bytes -= import.path.len();
-            self.queue.push_back(import.path.clone());
+            self.queue.push_back(import.path.as_str().to_owned());
         }
     }
 }

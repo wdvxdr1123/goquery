@@ -110,7 +110,7 @@ pub(in crate::analysis::query) fn signature_type_scoped(
             if symbol.name.len() > MAX_LABEL_BYTES {
                 return None;
             }
-            symbol.name.clone()
+            symbol.name.as_str().to_owned()
         } else {
             let import = workspace.import_path(path);
             let imported = workspace.files[file].imports.iter().find(|candidate| {
@@ -129,7 +129,7 @@ pub(in crate::analysis::query) fn signature_type_scoped(
                 return None;
             }
             if dot {
-                symbol.name.clone()
+                symbol.name.as_str().to_owned()
             } else {
                 format!("{alias}.{}", symbol.name)
             }

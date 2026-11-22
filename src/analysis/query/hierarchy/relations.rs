@@ -187,7 +187,7 @@ fn plain_interface_matches<'a>(
     target_file: &'a Path,
     candidate_file: &'a Path,
     candidate: &'a Symbol,
-    members: &'a [String],
+    members: &'a [crate::syntax::CompactStr],
 ) -> bool {
     let Some((file_key, _)) = workspace.files.get_key_value(candidate_file) else {
         return false;
@@ -230,7 +230,7 @@ fn plain_interface_implements<'a>(
     target: &MethodSet<'a>,
     candidate_file: &'a Path,
     candidate: &'a Symbol,
-    members: &'a [String],
+    members: &'a [crate::syntax::CompactStr],
 ) -> Option<bool> {
     let (file_key, _) = workspace.files.get_key_value(candidate_file)?;
     let mut unknown = false;
@@ -807,7 +807,7 @@ impl<'a, View> Context<'a, View> {
                             &target,
                             path,
                             candidate,
-                            info.members.as_slice(),
+                            &info.members,
                         )
                     }) {
                         Some(true) => {
@@ -1018,7 +1018,7 @@ impl<'a, View> Context<'a, View> {
                             let members = candidate
                                 .type_info
                                 .as_ref()
-                                .map(|info| info.members.as_slice())
+                                .map(|info| &*info.members)
                                 .unwrap_or_default();
                             self.with_sema(|sema| {
                                 plain_interface_matches(

@@ -401,7 +401,7 @@ pub(crate) fn result_type(
     let same_package = path.parent() == file.parent()
         && workspace.files.get(path)?.package == workspace.files.get(file)?.package;
     let candidate = if same_package {
-        symbol.name.clone()
+        symbol.name.as_str().to_owned()
     } else {
         let import = workspace.import_path(path)?;
         let imported = workspace
@@ -412,7 +412,7 @@ pub(crate) fn result_type(
             .find(|candidate| !candidate.is_blank() && candidate.path == import)?;
         let alias = workspace.import_name(imported)?;
         if imported.is_dot() {
-            symbol.name.clone()
+            symbol.name.as_str().to_owned()
         } else {
             format!("{alias}.{}", symbol.name)
         }

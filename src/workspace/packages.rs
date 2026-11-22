@@ -127,7 +127,7 @@ impl Workspace {
         if let Some(name) = import.explicit_name() {
             return Some(name);
         }
-        match self.package_names.names.get(&import.path) {
+        match self.package_names.names.get(import.path.as_str()) {
             Some(names) if names.len() == 1 => Some(names[0].0.as_str()),
             Some(_) => None,
             // Unindexed dependencies retain the existing lexical fallback. No

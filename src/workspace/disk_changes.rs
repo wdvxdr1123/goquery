@@ -354,7 +354,7 @@ impl Workspace {
         for (path, stamp) in candidates {
             if self
                 .started_at
-                .zip(stamp.modified)
+                .zip(stamp.modified_nanos())
                 .is_some_and(|(start, modified)| modified < start)
             {
                 continue;
@@ -380,7 +380,7 @@ impl Workspace {
                 if let Some(stamp) = DiskStamp::of(&manifest) {
                     if self
                         .started_at
-                        .zip(stamp.modified)
+                        .zip(stamp.modified_nanos())
                         .is_some_and(|(start, modified)| modified >= start)
                         && seen.insert(manifest.clone())
                     {

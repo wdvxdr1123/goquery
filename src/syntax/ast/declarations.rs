@@ -1,4 +1,115 @@
-use std::ops::Range;
+use std::borrow::Borrow;
+use std::fmt;
+use std::ops::{Deref, Range};
+
+/// Immutable heap string without spare capacity (16 bytes on 64-bit, with non-null niche).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct CompactStr(Box<str>);
+
+impl CompactStr {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for CompactStr {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for CompactStr {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for CompactStr {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CompactStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl serde::Serialize for CompactStr {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl From<&str> for CompactStr {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
+
+impl From<String> for CompactStr {
+    fn from(value: String) -> Self {
+        Self(value.into_boxed_str())
+    }
+}
+
+impl From<Box<str>> for CompactStr {
+    fn from(value: Box<str>) -> Self {
+        Self(value)
+    }
+}
+
+impl From<CompactStr> for String {
+    fn from(value: CompactStr) -> Self {
+        value.0.into_string()
+    }
+}
+
+impl PartialEq<str> for CompactStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CompactStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CompactStr {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<CompactStr> for str {
+    fn eq(&self, other: &CompactStr) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<CompactStr> for &str {
+    fn eq(&self, other: &CompactStr) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<CompactStr> for String {
+    fn eq(&self, other: &CompactStr) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CompactStr>() == 16);
+    assert!(std::mem::size_of::<Option<CompactStr>>() == 16);
+};
 
 /// Go declaration categories, independent of editor protocol numeric values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +140,7 @@ pub enum TypeConstructor {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Symbol<Span = Range<usize>, Body = Option<Range<usize>>> {
-    pub name: String,
+    pub name: CompactStr,
     pub kind: SymbolKind,
     /// Declaration-header facts, extracted once with the syntax stub.
     pub generic: bool,
@@ -87,15 +198,15 @@ pub struct TypeInfo {
     /// Named alias or defined underlying type, without a retained type tree.
     pub target: Option<TypeTarget>,
     /// Shallow named embeddings; search entries add no edges or substitutions.
-    pub embedded: Vec<String>,
+    pub embedded: Box<[CompactStr]>,
     /// Explicit member names that can shadow promoted selectors.
-    pub members: Vec<String>,
+    pub members: Box<[CompactStr]>,
     /// Additional search names. These do not assert selector/type relationships.
-    pub search_members: Vec<MemberName>,
+    pub search_members: Box<[MemberName]>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<TypeInfo>() <= 128);
+const _: () = assert!(std::mem::size_of::<TypeInfo>() <= 88);
 
 impl TypeInfo {
     pub fn is_interface(&self) -> bool {
@@ -129,13 +240,13 @@ pub struct TypeTarget {
     /// retained, and this offset asserts no semantic target relationship.
     pub body_start: u32,
     /// Target spelling, bounded to 16 KiB.
-    pub name: String,
+    pub name: CompactStr,
     pub alias: bool,
     pub generic: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<TypeTarget>() <= 32);
+const _: () = assert!(std::mem::size_of::<TypeTarget>() <= 24);
 
 /// Aggregate member categories, independent of protocol numeric values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,9 +261,12 @@ pub enum MemberKind {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MemberName {
-    pub name: String,
+    pub name: CompactStr,
     pub kind: MemberKind,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<MemberName>() <= 24);
 
 /// Query-local member name and source selection, relative to the type expression.
 #[derive(Debug)]
@@ -170,7 +284,7 @@ pub struct AggregateMember {
 pub enum ImportName {
     /// No written name; package resolution supplies the declared package name.
     Package,
-    Alias(String),
+    Alias(CompactStr),
     Dot,
     Blank,
 }
@@ -181,8 +295,11 @@ pub enum ImportName {
 pub struct Import {
     pub name: ImportName,
     /// Decoded UTF-8 import path.
-    pub path: String,
+    pub path: CompactStr,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Import>() <= 40);
 
 impl Import {
     /// Explicit source-level name, including `.` and `_`; `None` means no alias.

@@ -74,7 +74,7 @@ impl<'a, View> Context<'a, View> {
             }
             let import = self.workspace.import_path(file);
             let has_module = import.is_some();
-            let mut import = import.unwrap_or_else(|| stub.package.clone());
+            let mut import = import.unwrap_or_else(|| stub.package.as_str().to_owned());
             if has_module
                 && test_file(file)
                 && stub.package.ends_with("_test")

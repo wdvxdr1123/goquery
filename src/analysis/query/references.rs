@@ -124,7 +124,7 @@ impl<'a, View> Context<'a, View> {
             let Some(source) = self.workspace.source(candidate) else {
                 continue;
             };
-            if !source.contains(&target.name) {
+            if !source.contains(target.name.as_str()) {
                 source_time += phase.elapsed();
                 continue;
             }

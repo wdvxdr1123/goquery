@@ -9,7 +9,7 @@ pub mod token;
 /// Read-only syntax index for protocol syntax features.
 pub mod view;
 
-pub use ast::{AggregateMember, Import, ImportName, MemberKind, MemberName};
+pub use ast::{AggregateMember, CompactStr, Import, ImportName, MemberKind, MemberName};
 pub use ast::{BlockTree, LocalTypeParameters, Statement, StmtId, StmtKind};
 pub use ast::{
     ChanDir, FieldNode, InterfaceMember, InterfaceMemberNode, ParamNode, SigNode, SigNodeId,

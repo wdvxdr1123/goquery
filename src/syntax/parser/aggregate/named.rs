@@ -86,7 +86,7 @@ pub(super) fn target(source: &str) -> Option<TypeTarget> {
     }
     Some(TypeTarget {
         body_start,
-        name,
+        name: name.into(),
         alias,
         generic,
     })

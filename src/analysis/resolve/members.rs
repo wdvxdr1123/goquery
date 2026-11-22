@@ -63,7 +63,7 @@ impl<'a> MemberDeclId<'a> {
             info.members
                 .iter()
                 .find(|m| m.as_str() == target)
-                .map(String::as_str)
+                .map(crate::syntax::CompactStr::as_str)
                 .or_else(|| {
                     info.search_members
                         .iter()

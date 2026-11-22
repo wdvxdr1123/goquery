@@ -859,11 +859,11 @@ fn collect_import_names(workspace: &Workspace, file: &Path, source: &str) -> Vec
             TokenKind::String => {
                 if !explicit {
                     let literal = &source[token.span.clone()];
-                    let package =
-                        crate::syntax::decode_import_path(literal).and_then(|mut path| {
-                            workspace.sdk_import_identity(file, &mut path);
-                            workspace.declared_package_name(&path)
-                        });
+                    let package = crate::syntax::decode_import_path(literal).and_then(|path| {
+                        let mut path = crate::syntax::CompactStr::from(path);
+                        workspace.sdk_import_identity(file, &mut path);
+                        workspace.declared_package_name(&path)
+                    });
                     if let Some(package) = package
                         && let Some(offset) = literal.rfind(package)
                     {

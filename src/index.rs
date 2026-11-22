@@ -1,9 +1,10 @@
 mod identifiers;
 
 use crate::bloom::BloomFilter;
-use crate::syntax::{Import, TypeConstructor, TypeInfo};
+use crate::syntax::{CompactStr, Import, TypeConstructor, TypeInfo};
 use crate::text::SourceMap;
 use identifiers::IdentifierFilter;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use tower_lsp::lsp_types::Range as LspRange;
 
@@ -88,9 +89,16 @@ impl IndexedSymbol {
 /// and length. `None` modification time falls back to comparing the length.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DiskStamp {
-    pub(crate) modified: Option<u64>,
+    pub(crate) modified: Option<NonZeroU64>,
     pub(crate) len: u64,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<DiskStamp>() <= 16);
+    assert!(std::mem::size_of::<Option<DiskStamp>>() <= 24);
+    assert!(std::mem::size_of::<IndexedSymbol>() <= 120);
+};
 
 impl DiskStamp {
     pub(crate) fn of(path: &std::path::Path) -> Option<Self> {
@@ -104,9 +112,13 @@ impl DiskStamp {
                 .modified()
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos() as u64),
+                .and_then(|duration| NonZeroU64::new(duration.as_nanos() as u64)),
             len: metadata.len(),
         }
+    }
+
+    pub(crate) fn modified_nanos(self) -> Option<u64> {
+        self.modified.map(NonZeroU64::get)
     }
 
     /// Current wall clock in the same units as [`Self::modified`].
@@ -141,10 +153,10 @@ pub struct IndexedFile {
     pub(crate) identifiers: IdentifierFilter,
     pub(crate) import_paths: BloomFilter<1>,
     pub(crate) declarations: BloomFilter<4>,
-    pub package: String,
-    pub imports: Vec<Import>,
-    pub symbols: Vec<IndexedSymbol>,
-    pub(crate) constant_groups: Vec<[u32; 2]>,
+    pub package: CompactStr,
+    pub imports: Box<[Import]>,
+    pub symbols: Box<[IndexedSymbol]>,
+    pub(crate) constant_groups: Box<[[u32; 2]]>,
     /// Hash of every declaration-header byte range (signatures, type bodies,
     /// initializer expressions). Body-only edits leave it unchanged. It is
     /// fixed metadata for deciding when one file's edit can invalidate another
@@ -156,7 +168,7 @@ pub struct IndexedFile {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<IndexedFile>() <= 456);
+const _: () = assert!(std::mem::size_of::<IndexedFile>() <= 416);
 
 impl IndexedFile {
     pub(crate) fn rebuild_import_filter(&mut self) {
@@ -168,17 +180,7 @@ impl IndexedFile {
 }
 
 pub fn index_source(source: &str) -> IndexedFile {
-    let mut parsed = crate::syntax::stub(source);
-    // These lists become immutable index metadata. Parser growth capacity is
-    // useful during extraction but need not remain live for every source file.
-    parsed.imports.shrink_to_fit();
-    for symbol in &mut parsed.symbols {
-        if let Some(info) = &mut symbol.type_info {
-            info.embedded.shrink_to_fit();
-            info.members.shrink_to_fit();
-            info.search_members.shrink_to_fit();
-        }
-    }
+    let parsed = crate::syntax::stub(source);
     let declaration_digest = declaration_digest(source, &parsed.symbols);
     let map = SourceMap::new(source);
     let mut import_paths = BloomFilter::new();
@@ -229,8 +231,8 @@ pub fn index_source(source: &str) -> IndexedFile {
         identifiers: IdentifierFilter::new(source),
         import_paths,
         declarations,
-        package: parsed.package,
-        imports: parsed.imports,
+        package: parsed.package.into(),
+        imports: parsed.imports.into_boxed_slice(),
         constant_groups: parsed
             .constant_groups
             .into_iter()
@@ -240,7 +242,8 @@ pub fn index_source(source: &str) -> IndexedFile {
                     u32::try_from(span.end).ok()?,
                 ])
             })
-            .collect(),
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
         declaration_digest,
         stamp: None,
         symbols: parsed
@@ -277,7 +280,8 @@ pub fn index_source(source: &str) -> IndexedFile {
                     digest,
                 }
             })
-            .collect(),
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
     }
 }
 
@@ -438,8 +442,8 @@ mod tests {
         // Permanent memory footprint stays strictly bounded.
         #[cfg(target_pointer_width = "64")]
         {
-            assert!(std::mem::size_of::<TypeInfo>() <= 128);
-            assert!(std::mem::size_of::<IndexedFile>() <= 456);
+            assert!(std::mem::size_of::<TypeInfo>() <= 88);
+            assert!(std::mem::size_of::<IndexedFile>() <= 416);
         }
     }
 }
