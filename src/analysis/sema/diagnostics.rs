@@ -10,16 +10,17 @@ impl Semantics<'_> {
         file: &Path,
         source: &str,
         rows: &mut Vec<Diagnostic>,
-    ) {
+    ) -> Result<(), (i32, String)> {
+        self.check_cancelled()?;
         let Some(file) = self.intern_file(file) else {
-            return;
+            return Ok(());
         };
         let Some(stub) = self.workspace.files.get(file) else {
-            return;
+            return Ok(());
         };
         diagnostics::file_diagnostics(file, stub, source, rows);
         if rows.len() >= MAX_DIAGNOSTICS {
-            return;
+            return Ok(());
         }
         let mut include = |_| true;
         self.stream_matching_file_regions_with_mask(
@@ -31,6 +32,6 @@ impl Semantics<'_> {
                 let remaining = MAX_DIAGNOSTICS.saturating_sub(rows.len());
                 rows.extend(region.diagnostics.iter().take(remaining).cloned());
             },
-        );
+        )
     }
 }

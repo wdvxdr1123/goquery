@@ -68,6 +68,7 @@ impl<'a, View> Context<'a, View> {
             .map(|(file, stub)| (file.parent(), stub.package.as_str()))
             .collect();
         for (file, stub) in &self.workspace.files {
+            self.check_cancelled()?;
             if self.workspace.is_detached(file) {
                 continue;
             }

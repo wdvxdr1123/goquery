@@ -101,6 +101,182 @@ fn cancels_queued_highlight_and_reads_the_next_buffer_version() {
 }
 
 #[test]
+fn cancels_semantic_tokens_references_and_implementation_without_blocking_definition() {
+    let server = TestServer::start_session(
+        "cancel-multi-query",
+        &[("go.mod", "module example.com/cancelmulti\n\ngo 1.27.3\n")],
+        ".",
+        false,
+        |_| json!({"goroot": "", "fileWatch": false}),
+    );
+    let uri = server.uri("main.go");
+    let mut source = String::from(concat!(
+        "package p\n",
+        "type Runner interface { Run() }\n",
+        "type Impl struct{}\n",
+        "func (Impl) Run() {}\n",
+        "var X = 1\n",
+        "var _ = X\n",
+    ));
+    source.push_str(&"// padding for initial didOpen\n".repeat(12_000));
+    let burst: Vec<u8> = [
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": uri, "version": 1, "languageId": "go", "text": source}
+        }}),
+        json!({"jsonrpc": "2.0", "id": "sem", "method": "textDocument/semanticTokens/full", "params": {
+            "textDocument": {"uri": uri}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": "sem"}}),
+        json!({"jsonrpc": "2.0", "id": "refs", "method": "textDocument/references", "params": {
+            "textDocument": {"uri": uri},
+            "position": {"line": 5, "character": 8},
+            "context": {"includeDeclaration": true}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": "refs"}}),
+        json!({"jsonrpc": "2.0", "id": "impl", "method": "textDocument/implementation", "params": {
+            "textDocument": {"uri": uri},
+            "position": {"line": 1, "character": 5}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": "impl"}}),
+        json!({"jsonrpc": "2.0", "id": 99, "method": "textDocument/definition", "params": {
+            "textDocument": {"uri": uri},
+            "position": {"line": 5, "character": 8}
+        }}),
+    ]
+    .into_iter()
+    .flat_map(jsonrpc2::frame)
+    .collect();
+    server.send_raw(&burst);
+    for expected_id in ["sem", "refs", "impl"] {
+        let reply = server.recv_message();
+        assert_eq!(reply["id"], expected_id, "unexpected reply: {reply}");
+        assert_eq!(reply["error"]["code"], -32800, "expected cancel: {reply}");
+    }
+    let definition = server.recv_message();
+    assert_eq!(definition["id"], 99);
+    assert_eq!(
+        definition["result"],
+        json!([{"uri": uri, "range": {
+            "start": {"line": 4, "character": 4}, "end": {"line": 4, "character": 5}
+        }}])
+    );
+}
+
+#[test]
+fn supersedes_stale_live_diagnostics_per_file_without_dropping_other_packages() {
+    let server = TestServer::start_session(
+        "supersede-live-diagnostics",
+        &[
+            ("go.mod", "module example.com/sup\n\ngo 1.27.3\n"),
+            ("a/a.go", "package a\nfunc A() { _ = 1 }\n"),
+            ("b/b.go", "package b\nfunc B() { _ = 1 }\n"),
+        ],
+        ".",
+        false,
+        |_| {
+            json!({
+                "goroot": "",
+                "fileWatch": false,
+                "diagnostics": {"onSave": false}
+            })
+        },
+    );
+    let a_uri = server.uri("a/a.go");
+    let b_uri = server.uri("b/b.go");
+    let pad = "// padding to occupy worker during burst\n".repeat(12_000);
+    let a_v2 = "package a\nfunc A() { _ = staleV2 }\n";
+    let a_v3 = "package a\nfunc A() { _ = staleV3 }\n";
+    let a_v4 = "package a\nvar Ok = 1\nfunc A() { _ = Ok }\n";
+    let b_v2 = "package b\nfunc B() { _ = brokenB }\n";
+
+    // Open both files and drain initial clean diagnostics first.
+    server.did_open(&a_uri, "package a\nfunc A() { _ = 1 }\n");
+    assert!(server.published_diagnostics(&a_uri, 1).is_empty());
+    server.did_open(&b_uri, "package b\nfunc B() { _ = 1 }\n");
+    assert!(server.published_diagnostics(&b_uri, 1).is_empty());
+
+    // Burst: occupy the worker with a large edit on a.go, queue stale v3 + final v4
+    // on a.go AND an independent edit on b.go, then follow with definition on a.go.
+    let burst: Vec<u8> = [
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": a_uri, "version": 2},
+            "contentChanges": [{"text": format!("{a_v2}{pad}")}]
+        }}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": a_uri, "version": 3},
+            "contentChanges": [{"text": a_v3}]
+        }}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": a_uri, "version": 4},
+            "contentChanges": [{"text": a_v4}]
+        }}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": b_uri, "version": 2},
+            "contentChanges": [{"text": b_v2}]
+        }}),
+        json!({"jsonrpc": "2.0", "id": 42, "method": "textDocument/definition", "params": {
+            "textDocument": {"uri": a_uri},
+            "position": {"line": 2, "character": 15}
+        }}),
+    ]
+    .into_iter()
+    .flat_map(jsonrpc2::frame)
+    .collect();
+    server.send_raw(&burst);
+
+    let mut seen_a_versions = Vec::new();
+    let mut final_a_diags = None;
+    let mut final_b_diags = None;
+    let mut def_reply = None;
+    while final_a_diags.is_none() || final_b_diags.is_none() || def_reply.is_none() {
+        let msg = server.recv_message();
+        if msg.get("id") == Some(&json!(42)) {
+            def_reply = Some(msg);
+            continue;
+        }
+        if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
+            let params = &msg["params"];
+            let uri = params["uri"].as_str().unwrap_or("");
+            let version = params["version"].as_i64().unwrap_or(-1);
+            let diags = params["diagnostics"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if uri == a_uri {
+                seen_a_versions.push(version);
+                if version == 4 {
+                    final_a_diags = Some(diags);
+                }
+            } else if uri == b_uri && version == 2 {
+                final_b_diags = Some(diags);
+            }
+        }
+    }
+    assert!(
+        !seen_a_versions.contains(&3),
+        "stale v3 diagnostics on a.go should have been superseded: {seen_a_versions:?}"
+    );
+    assert!(
+        final_a_diags.unwrap().is_empty(),
+        "final v4 diagnostics on a.go must be clean"
+    );
+    let b_diags = final_b_diags.unwrap();
+    assert_eq!(
+        b_diags.len(),
+        1,
+        "b.go diagnostics must not be dropped: {b_diags:?}"
+    );
+    assert_eq!(b_diags[0]["message"], "undefined: brokenB");
+    let def_reply = def_reply.unwrap();
+    assert_eq!(
+        def_reply["result"],
+        json!([{"uri": a_uri, "range": {
+            "start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 6}
+        }}])
+    );
+}
+
+#[test]
 fn code_lens_preflight_preserves_escaped_cgo_imports() {
     let source = "package p\nimport \"\\U00000043\"\n";
     let mut server = TestServer::start_session(

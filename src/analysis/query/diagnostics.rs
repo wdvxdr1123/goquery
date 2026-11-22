@@ -47,11 +47,12 @@ impl ImportSpec {
 
 /// All diagnostics for the admitted file, or an empty list when the workspace
 /// has no metadata for it.
-pub(crate) fn diagnostics(context: &mut Context<'_>) -> Vec<Diagnostic> {
+pub(crate) fn diagnostics(context: &mut Context<'_>) -> Result<Vec<Diagnostic>, (i32, String)> {
+    context.check_cancelled()?;
     let workspace = context.workspace();
     let file = context.file();
     if !workspace.files.contains_key(file) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut rows = {
         let source = context.source();
@@ -66,13 +67,14 @@ pub(crate) fn diagnostics(context: &mut Context<'_>) -> Vec<Diagnostic> {
                     related: Vec::new(),
                 })
                 .collect(),
-            Err(error) => return vec![error],
+            Err(error) => return Ok(vec![error]),
         }
     };
+    context.check_cancelled()?;
     let (doc, sema) = context.split();
-    sema.file_diagnostics(doc.file(), doc.source(), &mut rows);
+    sema.file_diagnostics(doc.file(), doc.source(), &mut rows)?;
     rows.truncate(MAX_DIAGNOSTICS);
-    rows
+    Ok(rows)
 }
 
 /// Provably unused imports of the admitted file, for organize-import actions.

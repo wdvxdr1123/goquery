@@ -71,8 +71,15 @@ as the semantic reference, for editors and AI-assisted development.
   One frame can cross that threshold and one decoded frame can await admission.
   The worker has one queued job in addition to the job it is executing. Check
   cancellation before queuing a query, before computing it, and before emitting
-  its result. Document highlights also check cancellation between scan regions
-  and candidate matches.
+  its result. Streaming file-region queries (`semanticTokens`, `documentHighlight`,
+  `diagnostics`) check cancellation between regions, document highlights also
+  check between candidate matches, and cross-file/candidate queries (`references`,
+  `implementation`, `typeHierarchy`, `callHierarchy`, `rename`, `completion`,
+  `workspace/symbol`) check across file/candidate iterations. Push diagnostics
+  track bounded per-file (1024 entries) and global mutation epochs in read-ahead
+  so newer edits, closes, or disk/workspace changes cooperatively abort stale
+  diagnostic runs, and background `fileWatch` diagnostics yield per file on the
+  worker so interactive requests can interleave.
 - Keep dependencies directed: features → analysis/query/workspace; analysis must
   not import feature or server modules. Do not reintroduce retired Workspace
   semantic entry points; document features admit through `analysis::query::Context`.

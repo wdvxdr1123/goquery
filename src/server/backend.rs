@@ -1,6 +1,6 @@
 //! Typed tower-lsp endpoints delegate to the existing bounded semantic queries.
 use super::capabilities;
-use super::scheduling::CANCELLATION;
+use super::scheduling::{CANCELLATION, DiagnosticCancel, MUTATION_EPOCH};
 use super::transport::ProcessStatus;
 use super::worker::Worker;
 use crate::features::{self, CallDirection, DocumentQuery, Query, TypeDirection};
@@ -9,7 +9,7 @@ use futures::lock::Mutex as AsyncMutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,6 +35,7 @@ pub(super) struct Backend {
     client: tower_lsp::Client,
     workspace: Worker,
     status: Arc<ProcessStatus>,
+    diagnostics: Arc<DiagnosticCancel>,
     /// Sampled once: GOQUERY_DISABLE_DIAG keeps all push diagnostics off.
     diagnostics_enabled: bool,
     dependency_diagnostic_slots: Arc<Semaphore>,
@@ -53,36 +54,60 @@ enum DiagnosticTrigger {
     DiskChange,
 }
 
+fn single_file_diagnostics(
+    workspace: &mut Workspace,
+    file: &Path,
+    trigger: DiagnosticTrigger,
+    cancel: &AtomicBool,
+) -> Option<DiagnosticUpdate> {
+    if workspace.diagnostics_on_save && trigger != DiagnosticTrigger::Save {
+        return None;
+    }
+    let value = features::execute_cancellable(
+        workspace,
+        Query::Document {
+            file,
+            query: DocumentQuery::Diagnostics,
+        },
+        Some(cancel),
+    )
+    .ok()?;
+    if crate::error::check_cancelled(Some(cancel)).is_err() {
+        return None;
+    }
+    let diagnostics = decode::<Vec<lsp::Diagnostic>>(value).ok()?;
+    let uri = url::Url::from_file_path(file).ok()?;
+    Some((
+        uri,
+        diagnostics,
+        workspace.publish_version(file, trigger == DiagnosticTrigger::DiskChange),
+    ))
+}
+
 fn diagnostics_values(
     workspace: &mut Workspace,
     files: &[PathBuf],
     trigger: DiagnosticTrigger,
+    diagnostics: &DiagnosticCancel,
+    origin: Option<&Path>,
+    epoch: u64,
 ) -> Vec<DiagnosticUpdate> {
     if workspace.diagnostics_on_save && trigger != DiagnosticTrigger::Save {
         return Vec::new();
     }
     let mut updates = Vec::with_capacity(files.len());
     for file in files {
-        let Ok(value) = features::execute(
-            workspace,
-            Query::Document {
-                file,
-                query: DocumentQuery::Diagnostics,
-            },
-        ) else {
+        if diagnostics.is_superseded(origin, epoch) {
+            break;
+        }
+        let Some(cancel) = diagnostics.begin_file(file, origin, epoch) else {
             continue;
         };
-        let Ok(diagnostics) = decode::<Vec<lsp::Diagnostic>>(value) else {
-            continue;
-        };
-        let Ok(uri) = url::Url::from_file_path(file) else {
-            continue;
-        };
-        updates.push((
-            uri,
-            diagnostics,
-            workspace.publish_version(file, trigger == DiagnosticTrigger::DiskChange),
-        ));
+        let update = single_file_diagnostics(workspace, file, trigger, &cancel);
+        diagnostics.finish_file(&cancel);
+        if let Some(update) = update {
+            updates.push(update);
+        }
     }
     updates
 }
@@ -143,11 +168,13 @@ impl Backend {
         client: tower_lsp::Client,
         status: Arc<ProcessStatus>,
         worker: Worker,
+        diagnostics: Arc<DiagnosticCancel>,
     ) -> Self {
         Self {
             client,
             workspace: worker,
             status,
+            diagnostics,
             diagnostics_enabled: std::env::var_os("GOQUERY_DISABLE_DIAG").is_none(),
             dependency_diagnostic_slots: Arc::new(Semaphore::new(
                 MAX_PENDING_DEPENDENCY_DIAGNOSTICS,
@@ -176,6 +203,7 @@ impl Backend {
         let workspace = self.workspace.clone();
         let client = self.client.clone();
         let diagnostics_enabled = self.diagnostics_enabled;
+        let diagnostics = self.diagnostics.clone();
         tokio::spawn(async move {
             loop {
                 signal.notified().await;
@@ -194,11 +222,11 @@ impl Backend {
                         break;
                     }
                 }
-                let updates = workspace
+                let applied = workspace
                     .run(move |workspace| {
                         let batch = workspace.take_file_changes();
                         if batch.is_empty() {
-                            return Vec::new();
+                            return None;
                         }
                         let (changed, full_rescan) = workspace.reconcile_watch_batch(batch);
                         let affected = if changed.is_empty() {
@@ -219,17 +247,51 @@ impl Backend {
                         if full_rescan {
                             workspace.refresh_file_watch(true);
                         }
-                        if diagnostics_enabled {
-                            diagnostics_values(workspace, &affected, DiagnosticTrigger::DiskChange)
+                        if diagnostics_enabled && !workspace.diagnostics_on_save {
+                            Some(affected)
                         } else {
-                            Vec::new()
+                            Some(Vec::new())
                         }
                     })
                     .await;
-                let Ok(updates) = updates else {
+                let Ok(applied) = applied else {
                     break;
                 };
-                publish_diagnostics(client.clone(), updates).await;
+                let Some(affected) = applied else {
+                    continue;
+                };
+                if affected.is_empty() {
+                    continue;
+                }
+                // Compute background disk-change diagnostics one file per
+                // worker turn so interactive LSP queries can interleave cleanly
+                // and newer edits abort stale work between regions.
+                let epoch = diagnostics.bump_global();
+                for file in affected {
+                    if diagnostics.is_superseded(None, epoch) {
+                        break;
+                    }
+                    let diagnostics = diagnostics.clone();
+                    let update = workspace
+                        .run(move |workspace| {
+                            let cancel = diagnostics.begin_file(&file, None, epoch)?;
+                            let update = single_file_diagnostics(
+                                workspace,
+                                &file,
+                                DiagnosticTrigger::DiskChange,
+                                &cancel,
+                            );
+                            diagnostics.finish_file(&cancel);
+                            update
+                        })
+                        .await;
+                    let Ok(update) = update else {
+                        return;
+                    };
+                    if let Some(update) = update {
+                        publish_diagnostics(client.clone(), vec![update]).await;
+                    }
+                }
             }
         });
     }
@@ -363,13 +425,36 @@ impl Backend {
     }
 
     /// Compute diagnostics on the worker; publish without holding its queue.
-    async fn refresh_diagnostics(&self, files: Vec<PathBuf>, trigger: DiagnosticTrigger) {
+    async fn refresh_diagnostics(
+        &self,
+        files: Vec<PathBuf>,
+        origin: Option<PathBuf>,
+        trigger: DiagnosticTrigger,
+    ) {
         if !self.diagnostics_enabled || files.is_empty() {
             return;
         }
+        let epoch = MUTATION_EPOCH
+            .try_with(|epoch| *epoch)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.diagnostics.current_epoch());
+        if self.diagnostics.is_superseded(origin.as_deref(), epoch) {
+            return;
+        }
+        let diagnostics = self.diagnostics.clone();
         let computed = self
             .workspace
-            .run(move |workspace| diagnostics_values(workspace, &files, trigger))
+            .run(move |workspace| {
+                diagnostics_values(
+                    workspace,
+                    &files,
+                    trigger,
+                    &diagnostics,
+                    origin.as_deref(),
+                    epoch,
+                )
+            })
             .await;
         let Ok(updates) = computed else {
             return;
@@ -382,6 +467,14 @@ impl Backend {
 
     async fn refresh_open_diagnostics(&self, file: PathBuf, version: i32, affected: Vec<PathBuf>) {
         if !self.diagnostics_enabled || affected.is_empty() {
+            return;
+        }
+        let epoch = MUTATION_EPOCH
+            .try_with(|epoch| *epoch)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.diagnostics.current_epoch());
+        if self.diagnostics.is_superseded(Some(&file), epoch) {
             return;
         }
         let check_file = file.clone();
@@ -410,13 +503,18 @@ impl Backend {
             let workspace = self.workspace.clone();
             let client = self.client.clone();
             let last_query_finished = Arc::clone(&self.last_query_finished);
+            let diagnostics = self.diagnostics.clone();
             tokio::spawn(async move {
                 let _slot = slot;
                 let mut deadline = Instant::now() + DEPENDENCY_OPEN_DIAGNOSTIC_DELAY;
                 let updates = loop {
                     tokio::time::sleep_until(deadline).await;
+                    if diagnostics.is_superseded(Some(&file), epoch) {
+                        return;
+                    }
                     let file = file.clone();
                     let last_query_finished = last_query_finished.clone();
+                    let diagnostics = diagnostics.clone();
                     let next = workspace
                         .run(move |workspace| {
                             if workspace.document_version(&file) != Some(version)
@@ -431,8 +529,11 @@ impl Backend {
                             }
                             Some(Ok(diagnostics_values(
                                 workspace,
-                                &[file],
+                                std::slice::from_ref(&file),
                                 DiagnosticTrigger::Change,
+                                &diagnostics,
+                                Some(&file),
+                                epoch,
                             )))
                         })
                         .await;
@@ -445,7 +546,7 @@ impl Backend {
                 publish_diagnostics(client, updates).await;
             });
         } else {
-            self.refresh_diagnostics(affected, DiagnosticTrigger::Change)
+            self.refresh_diagnostics(affected, Some(file), DiagnosticTrigger::Change)
                 .await;
         }
     }
@@ -527,6 +628,7 @@ impl LanguageServer for Backend {
             && let Some(change) = params.content_changes.into_iter().last()
         {
             let version = params.text_document.version;
+            let origin = file.clone();
             let affected = self
                 .workspace
                 .run(move |workspace| {
@@ -542,13 +644,14 @@ impl LanguageServer for Backend {
                 })
                 .await
                 .unwrap_or_default();
-            self.refresh_diagnostics(affected, DiagnosticTrigger::Change)
+            self.refresh_diagnostics(affected, Some(origin), DiagnosticTrigger::Change)
                 .await;
         }
     }
 
     async fn did_close(&self, params: lsp::DidCloseTextDocumentParams) {
         if let Ok(file) = params.text_document.uri.to_file_path() {
+            let origin = file.clone();
             let affected = self
                 .workspace
                 .run(move |workspace| {
@@ -565,19 +668,20 @@ impl LanguageServer for Backend {
             tokio::spawn(async move {
                 let _ = client.publish_diagnostics(uri, Vec::new(), None).await;
             });
-            self.refresh_diagnostics(affected, DiagnosticTrigger::Change)
+            self.refresh_diagnostics(affected, Some(origin), DiagnosticTrigger::Change)
                 .await;
         }
     }
 
     async fn did_save(&self, params: lsp::DidSaveTextDocumentParams) {
         if let Ok(file) = params.text_document.uri.to_file_path() {
+            let origin = file.clone();
             let affected = self
                 .workspace
                 .run(move |workspace| Self::update(workspace, WorkspaceEvent::Save(file)))
                 .await
                 .unwrap_or_default();
-            self.refresh_diagnostics(affected, DiagnosticTrigger::Save)
+            self.refresh_diagnostics(affected, Some(origin), DiagnosticTrigger::Save)
                 .await;
         }
     }
@@ -622,7 +726,7 @@ impl LanguageServer for Backend {
             .run(move |workspace| Self::update(workspace, WorkspaceEvent::WatchedFiles(files)))
             .await
             .unwrap_or_default();
-        self.refresh_diagnostics(affected, DiagnosticTrigger::Change)
+        self.refresh_diagnostics(affected, None, DiagnosticTrigger::Change)
             .await;
     }
 

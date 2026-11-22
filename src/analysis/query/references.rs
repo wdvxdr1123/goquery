@@ -49,6 +49,7 @@ impl<'a, View> Context<'a, View> {
         let fingerprint = Fingerprint::new(name.as_bytes());
         let mut locations = Vec::new();
         for (file, stub) in candidates {
+            self.check_cancelled()?;
             if !stub.identifiers.may_contain_fingerprint(fingerprint) {
                 continue;
             }
@@ -67,6 +68,7 @@ impl<'a, View> Context<'a, View> {
             }
             let map = SourceMap::new(&source);
             for span in spans {
+                self.check_cancelled()?;
                 if !include_declaration && file == target_file && span == *selection {
                     continue;
                 }
@@ -113,6 +115,7 @@ impl<'a, View> Context<'a, View> {
         let fingerprint = Fingerprint::new(index.name().as_bytes());
         let package_global_only = target.receiver.is_none();
         for (candidate, stub) in candidates {
+            self.check_cancelled()?;
             if !stub.identifiers.may_contain_fingerprint(fingerprint) {
                 continue;
             }
@@ -147,6 +150,7 @@ impl<'a, View> Context<'a, View> {
             }
             let phase = Instant::now();
             for span in spans {
+                self.check_cancelled()?;
                 if !(include_declaration || candidate != target_file || span.start != target.start)
                 {
                     continue;
@@ -251,6 +255,7 @@ impl<'a, View> Context<'a, View> {
             identity.selection[1] as usize,
         ];
         for (file, stub) in candidates {
+            self.check_cancelled()?;
             if !stub.identifiers.may_contain_fingerprint(fingerprint) {
                 continue;
             }
@@ -266,6 +271,7 @@ impl<'a, View> Context<'a, View> {
             }
             let map = SourceMap::new(&source);
             for span in spans {
+                self.check_cancelled()?;
                 if !include_declaration
                     && file == decl_file.as_path()
                     && span.start == decl_sel[0]

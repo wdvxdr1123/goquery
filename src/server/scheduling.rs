@@ -3,7 +3,9 @@ use super::transport::ProcessStatus;
 use futures::future::BoxFuture;
 use futures::task::AtomicWaker;
 use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
@@ -13,9 +15,126 @@ use tower_lsp::jsonrpc::{Id, Request, Response};
 
 const MAX_ADMITTED_MESSAGES: usize = 8;
 const READ_AHEAD_BYTES: usize = 1024 * 1024;
+const MAX_TRACKED_DIAGNOSTIC_FILES: usize = 1024;
 
 tokio::task_local! {
     pub(super) static CANCELLATION: Option<Arc<AtomicBool>>;
+    pub(super) static MUTATION_EPOCH: Option<u64>;
+}
+
+struct ActiveDiagnostic {
+    file: PathBuf,
+    origin: Option<PathBuf>,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct DiagnosticState {
+    next_epoch: u64,
+    global_epoch: u64,
+    file_epochs: HashMap<PathBuf, u64>,
+    file_order: VecDeque<PathBuf>,
+    active: Option<ActiveDiagnostic>,
+}
+
+/// Tracks workspace-mutation epochs so stale push-diagnostic runs abort
+/// cooperatively when a newer edit, close, or disk/workspace change arrives.
+#[derive(Default)]
+pub(super) struct DiagnosticCancel {
+    state: Mutex<DiagnosticState>,
+}
+
+impl DiagnosticCancel {
+    pub(super) fn bump_file(&self, file: PathBuf) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.next_epoch = state.next_epoch.saturating_add(1);
+        let epoch = state.next_epoch;
+        if !state.file_epochs.contains_key(&file) {
+            if state.file_order.len() >= MAX_TRACKED_DIAGNOSTIC_FILES
+                && let Some(oldest) = state.file_order.pop_front()
+            {
+                state.file_epochs.remove(&oldest);
+            }
+            state.file_order.push_back(file.clone());
+        }
+        state.file_epochs.insert(file.clone(), epoch);
+        if let Some(active) = &state.active
+            && active.epoch < epoch
+            && (active.file == file || active.origin.as_deref() == Some(file.as_path()))
+        {
+            active.cancel.store(true, Ordering::Relaxed);
+        }
+        epoch
+    }
+
+    pub(super) fn bump_global(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.next_epoch = state.next_epoch.saturating_add(1);
+        let epoch = state.next_epoch;
+        state.global_epoch = epoch;
+        if let Some(active) = &state.active
+            && active.epoch < epoch
+        {
+            active.cancel.store(true, Ordering::Relaxed);
+        }
+        epoch
+    }
+
+    pub(super) fn current_epoch(&self) -> u64 {
+        self.state.lock().unwrap().next_epoch
+    }
+
+    pub(super) fn is_superseded(&self, origin: Option<&Path>, expected_epoch: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.global_epoch > expected_epoch {
+            return true;
+        }
+        origin.is_some_and(|file| {
+            state
+                .file_epochs
+                .get(file)
+                .is_some_and(|&epoch| epoch > expected_epoch)
+        })
+    }
+
+    pub(super) fn begin_file(
+        &self,
+        file: &Path,
+        origin: Option<&Path>,
+        expected_epoch: u64,
+    ) -> Option<Arc<AtomicBool>> {
+        let mut state = self.state.lock().unwrap();
+        let file_epoch = state.file_epochs.get(file).copied().unwrap_or(0);
+        let origin_epoch = origin
+            .and_then(|o| state.file_epochs.get(o).copied())
+            .unwrap_or(0);
+        if state.global_epoch > expected_epoch
+            || file_epoch > expected_epoch
+            || origin_epoch > expected_epoch
+        {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.active = Some(ActiveDiagnostic {
+            file: file.to_path_buf(),
+            origin: origin.map(Path::to_path_buf),
+            epoch: expected_epoch,
+            cancel: cancel.clone(),
+        });
+        Some(cancel)
+    }
+
+    pub(super) fn finish_file(&self, cancel: &Arc<AtomicBool>) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.cancel, cancel))
+        {
+            state.active = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -49,6 +168,7 @@ pub(super) struct ProtocolExtensions<S> {
     status: Arc<ProcessStatus>,
     admission: Arc<Admission>,
     pending: Vec<(Id, Weak<AtomicBool>)>,
+    diagnostics: Arc<DiagnosticCancel>,
     trace: bool,
 }
 
@@ -85,12 +205,17 @@ impl RequestTiming {
 }
 
 impl<S> ProtocolExtensions<S> {
-    pub(super) fn new(inner: S, status: Arc<ProcessStatus>) -> Self {
+    pub(super) fn new(
+        inner: S,
+        status: Arc<ProcessStatus>,
+        diagnostics: Arc<DiagnosticCancel>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             status,
             admission: Arc::new(Admission::default()),
             pending: Vec::new(),
+            diagnostics,
             trace: std::env::var_os("GOQUERY_TRACE_LSP").is_some(),
         }
     }
@@ -138,6 +263,18 @@ where
             self.pending.push((id.clone(), Arc::downgrade(&flag)));
             flag
         });
+        let mutation_epoch = match request.method() {
+            "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => request
+                .params()
+                .and_then(|params| params.get("textDocument"))
+                .and_then(|doc| doc.get("uri"))
+                .and_then(crate::workspace::path)
+                .map(|file| self.diagnostics.bump_file(file)),
+            "workspace/didChangeWatchedFiles" | "workspace/didChangeWorkspaceFolders" => {
+                Some(self.diagnostics.bump_global())
+            }
+            _ => None,
+        };
         let initialize = request.method() == "initialize";
         let timing = self
             .trace
@@ -156,31 +293,34 @@ where
             cancellation: cancellation.clone(),
         };
         let inner = self.inner.clone();
-        Box::pin(CANCELLATION.scope(cancellation, async move {
-            let _slot = slot;
-            let started = timing.as_ref().map(|_| Instant::now());
-            // Defer tower-lsp routing until this handler reaches the head of
-            // the queue, including lifecycle transitions performed by call().
-            poll_fn(|cx| inner.lock().unwrap().poll_ready(cx)).await?;
-            let future = inner.lock().unwrap().call(request);
-            let response = future.await?;
-            if let Some((timing, started)) = timing.zip(started) {
-                timing.finish(started, response.as_ref());
-            }
-            Ok(response.map(|response| {
-                if !initialize {
-                    return response;
+        Box::pin(CANCELLATION.scope(
+            cancellation,
+            MUTATION_EPOCH.scope(mutation_epoch, async move {
+                let _slot = slot;
+                let started = timing.as_ref().map(|_| Instant::now());
+                // Defer tower-lsp routing until this handler reaches the head of
+                // the queue, including lifecycle transitions performed by call().
+                poll_fn(|cx| inner.lock().unwrap().poll_ready(cx)).await?;
+                let future = inner.lock().unwrap().call(request);
+                let response = future.await?;
+                if let Some((timing, started)) = timing.zip(started) {
+                    timing.finish(started, response.as_ref());
                 }
-                let (id, result) = response.into_parts();
-                // lsp-types 0.94.1 omits this implemented capability.
-                Response::from_parts(
-                    id,
-                    result.map(|mut result| {
-                        result["capabilities"]["typeHierarchyProvider"] = true.into();
-                        result
-                    }),
-                )
-            }))
-        }))
+                Ok(response.map(|response| {
+                    if !initialize {
+                        return response;
+                    }
+                    let (id, result) = response.into_parts();
+                    // lsp-types 0.94.1 omits this implemented capability.
+                    Response::from_parts(
+                        id,
+                        result.map(|mut result| {
+                            result["capabilities"]["typeHierarchyProvider"] = true.into();
+                            result
+                        }),
+                    )
+                }))
+            }),
+        ))
     }
 }

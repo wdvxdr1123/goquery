@@ -161,6 +161,7 @@ impl<'a> Context<'a> {
     ) -> Result<Vec<SourceLocation<'a>>, (i32, String)> {
         let mut locations: Vec<SourceLocation<'a>> = Vec::new();
         for target in self.method_relations(file, owner, supers, name)? {
+            self.check_cancelled()?;
             let Some(member) = self.with_sema(|sema| {
                 sema.relations().implementation_method_object(
                     DeclId {

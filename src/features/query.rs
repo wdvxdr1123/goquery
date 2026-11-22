@@ -51,29 +51,29 @@ pub(crate) enum DocumentQuery<'a> {
     DocumentLink,
 }
 
-pub(crate) fn execute(workspace: &mut Workspace, query: Query<'_>) -> Result<Value, (i32, String)> {
-    execute_cancellable(workspace, query, None)
-}
-
-pub(crate) fn execute_cancellable(
-    workspace: &mut Workspace,
+pub(crate) fn execute_cancellable<'a>(
+    workspace: &'a mut Workspace,
     query: Query<'_>,
-    cancellation: Option<&AtomicBool>,
+    cancellation: Option<&'a AtomicBool>,
 ) -> Result<Value, (i32, String)> {
+    crate::error::check_cancelled(cancellation)?;
     let (file, query) = match query {
         Query::WorkspaceSymbols(params) => {
-            return super::symbol_search::execute(&Context::metadata(workspace), params);
+            return super::symbol_search::execute(
+                &Context::metadata(workspace).with_cancellation(cancellation),
+                params,
+            );
         }
         Query::Calls(direction, params) => {
             return super::call_hierarchy::execute(
-                &mut Context::metadata(workspace),
+                &mut Context::metadata(workspace).with_cancellation(cancellation),
                 params,
                 matches!(direction, CallDirection::Incoming),
             );
         }
         Query::Types(direction, params) => {
             return super::type_hierarchy::execute(
-                &mut Context::metadata(workspace),
+                &mut Context::metadata(workspace).with_cancellation(cancellation),
                 params,
                 matches!(direction, TypeDirection::Supertypes),
                 super::type_hierarchy::Relation::Structural,
@@ -81,7 +81,7 @@ pub(crate) fn execute_cancellable(
         }
         Query::Embedding(direction, params) => {
             return super::type_hierarchy::execute(
-                &mut Context::metadata(workspace),
+                &mut Context::metadata(workspace).with_cancellation(cancellation),
                 params,
                 matches!(direction, TypeDirection::Supertypes),
                 super::type_hierarchy::Relation::Embedding,
@@ -119,7 +119,9 @@ pub(crate) fn execute_cancellable(
             | DocumentQuery::Symbols
     ) {
         let hierarchical = workspace.hierarchical_document_symbols;
-        let Ok(mut context) = Context::source_only(workspace, file) else {
+        let Ok(mut context) =
+            Context::source_only(workspace, file).map(|ctx| ctx.with_cancellation(cancellation))
+        else {
             return Ok(Value::Null);
         };
         return match query {
@@ -134,7 +136,7 @@ pub(crate) fn execute_cancellable(
     let completion_config = workspace.completion_config;
     let signature_plaintext = workspace.signature_plaintext;
     let mut context = match Context::new(workspace, file) {
-        Ok(context) => context,
+        Ok(context) => context.with_cancellation(cancellation),
         Err(error) => {
             // gopls keeps answering open documents outside the build scope through
             // an orphaned-file package. Until that native path exists, semantic
@@ -206,7 +208,7 @@ pub(crate) fn execute_cancellable(
         DocumentQuery::Rename(_) => super::rename::execute(&mut context, offset, params),
         DocumentQuery::Implementation(_) => super::implementation::execute(&mut context, offset),
         DocumentQuery::DocumentHighlight(_) => {
-            super::document::highlight::execute(&mut context, offset, cancellation)
+            super::document::highlight::execute(&mut context, offset)
         }
         DocumentQuery::PrepareCallHierarchy(_) => super::navigation::prepare_hierarchy(
             &mut context,

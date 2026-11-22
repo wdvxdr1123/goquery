@@ -149,6 +149,7 @@ pub(super) fn collect(
         }
     }
     let (doc, sema) = context.split();
+    doc.check_cancelled()?;
     let file = doc.file();
     let source = doc.source();
     let map = SourceMap::new(source);
@@ -184,6 +185,7 @@ pub(super) fn collect(
                 .collect();
         }
     }
+    doc.check_cancelled()?;
     // Formatting follows the 200-item rank cutoff. Re-query the operand in the
     // same native region rather than retaining TypeIds across facade calls.
     if let Some(selector) = member_site {
@@ -206,6 +208,7 @@ pub(super) fn collect(
             }
         }
     }
+    doc.check_cancelled()?;
     let edit = super::items::PresentationContext {
         doc,
         map: &map,
@@ -221,7 +224,7 @@ pub(super) fn collect(
         &edit,
         sema,
         render_documentation,
-    );
+    )?;
     if trace {
         eprintln!(
             "completion query profile: scope={scope_time:?} receiver={receiver_time:?} collection={collection_time:?} render={:?} items={} total={:?}",

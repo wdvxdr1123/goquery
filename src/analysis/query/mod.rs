@@ -29,6 +29,7 @@ use source::SourceView;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 pub(crate) struct Document<'a> {
     file: &'a Path,
@@ -42,6 +43,7 @@ pub(in crate::analysis::query) struct DocumentView<'b, 'a> {
     pub(in crate::analysis::query) file: &'a Path,
     pub(in crate::analysis::query) source: &'b str,
     build_view: Option<crate::workspace::BuildView<'a>>,
+    cancellation: Option<&'a AtomicBool>,
 }
 
 impl<'b, 'a> DocumentView<'b, 'a> {
@@ -55,6 +57,14 @@ impl<'b, 'a> DocumentView<'b, 'a> {
 
     pub(in crate::analysis::query) fn source(&self) -> &'b str {
         self.source
+    }
+
+    pub(in crate::analysis::query) fn check_cancelled(&self) -> Result<(), (i32, String)> {
+        crate::error::check_cancelled(self.cancellation)
+    }
+
+    pub(in crate::analysis::query) fn cancellation(&self) -> Option<&'a AtomicBool> {
+        self.cancellation
     }
 
     pub(in crate::analysis::query) fn resolver(&self) -> crate::analysis::resolve::View<'a> {
@@ -71,17 +81,32 @@ pub(crate) struct Context<'a, View = Document<'a>> {
     view: View,
     build_view: Option<crate::workspace::BuildView<'a>>,
     sema: Option<SemanticSession<'a>>,
+    cancellation: Option<&'a AtomicBool>,
 }
 
 impl<'a, View> Context<'a, View> {
+    pub(crate) fn with_cancellation(mut self, cancellation: Option<&'a AtomicBool>) -> Self {
+        self.cancellation = cancellation;
+        if let Some(sema) = self.sema.take() {
+            self.sema = Some(sema.with_cancellation(cancellation));
+        }
+        self
+    }
+
+    pub(in crate::analysis::query) fn check_cancelled(&self) -> Result<(), (i32, String)> {
+        crate::error::check_cancelled(self.cancellation)
+    }
+
     fn ensure_sema(&mut self) -> &mut SemanticSession<'a> {
         let workspace = self.workspace;
         let build_view = self.build_view;
+        let cancellation = self.cancellation;
         self.sema.get_or_insert_with(|| {
             SemanticSession::new(
                 workspace,
                 build_view.unwrap_or_else(|| workspace.build_view(None)),
             )
+            .with_cancellation(cancellation)
         })
     }
 
@@ -157,6 +182,7 @@ impl<'a> Context<'a, ()> {
             view: (),
             build_view: None,
             sema: None,
+            cancellation: None,
         }
     }
 }
@@ -185,6 +211,7 @@ impl<'a> Context<'a> {
             },
             build_view: Some(workspace.build_view(Some(file))),
             sema: None,
+            cancellation: None,
         })
     }
 
@@ -216,6 +243,7 @@ impl<'a> Context<'a> {
             view,
             build_view: Some(workspace.build_view(Some(file))),
             sema: None,
+            cancellation: None,
         })
     }
 
@@ -224,17 +252,20 @@ impl<'a> Context<'a> {
     ) -> (DocumentView<'_, 'a>, &mut SemanticSession<'a>) {
         let workspace = self.workspace;
         let build_view = self.build_view;
+        let cancellation = self.cancellation;
         let sema = self.sema.get_or_insert_with(|| {
             SemanticSession::new(
                 workspace,
                 build_view.unwrap_or_else(|| workspace.build_view(None)),
             )
+            .with_cancellation(cancellation)
         });
         let doc = DocumentView {
             workspace,
             file: self.view.file,
             source: self.view.source.text(),
             build_view,
+            cancellation,
         };
         (doc, sema)
     }
@@ -261,6 +292,7 @@ impl<'a> Context<'a> {
                 view: (),
                 build_view: self.build_view,
                 sema: self.sema,
+                cancellation: self.cancellation,
             },
         )
     }

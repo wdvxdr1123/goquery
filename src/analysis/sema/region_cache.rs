@@ -184,7 +184,7 @@ impl<'a> Semantics<'a> {
         window: Option<std::ops::Range<usize>>,
         mask: RecordMask,
         visit: impl FnMut(&mut super::RegionView<'_, 'a>),
-    ) {
+    ) -> Result<(), (i32, String)> {
         self.visit_matching_file_regions(
             file,
             source,
@@ -195,7 +195,7 @@ impl<'a> Semantics<'a> {
                     .is_none_or(|w| (s as usize) < w.end && (e as usize) > w.start)
             },
             visit,
-        );
+        )
     }
 
     pub(crate) fn visit_matching_file_regions(
@@ -205,7 +205,7 @@ impl<'a> Semantics<'a> {
         mask: RecordMask,
         mut include: impl FnMut([u32; 2]) -> bool,
         mut visit: impl FnMut(&mut super::RegionView<'_, 'a>),
-    ) {
+    ) -> Result<(), (i32, String)> {
         self.stream_matching_file_regions_with_mask(
             file,
             source,
@@ -224,7 +224,7 @@ impl<'a> Semantics<'a> {
                 };
                 visit(&mut view);
             },
-        );
+        )
     }
 
     pub(super) fn stream_matching_file_regions_with_mask(
@@ -240,7 +240,7 @@ impl<'a> Semantics<'a> {
             Option<(usize, &syntax::BlockTree)>,
             Option<(usize, &syntax::Signature)>,
         ),
-    ) {
+    ) -> Result<(), (i32, String)> {
         enum RegionItem<'a> {
             Function(&'a IndexedSymbol),
             ConstGroup([u32; 2]),
@@ -248,9 +248,10 @@ impl<'a> Semantics<'a> {
             TypeDecl(&'a IndexedSymbol),
         }
 
+        self.check_cancelled()?;
         self.cached = None;
         let Some(stub) = self.workspace.files.get(file) else {
-            return;
+            return Ok(());
         };
 
         let mut items: Vec<([u32; 2], RegionItem<'a>)> = Vec::new();
@@ -293,6 +294,11 @@ impl<'a> Semantics<'a> {
 
         let mut prev_end = 0u32;
         for (span, item) in items {
+            if let Err(err) = self.check_cancelled() {
+                self.parsed_body = None;
+                self.prepare_for_new_region();
+                return Err(err);
+            }
             if span[1] <= prev_end {
                 continue;
             }
@@ -336,6 +342,7 @@ impl<'a> Semantics<'a> {
             self.parsed_body = None;
         }
         self.prepare_for_new_region();
+        self.check_cancelled()
     }
 
     pub(super) fn build_function_region_with_mask(

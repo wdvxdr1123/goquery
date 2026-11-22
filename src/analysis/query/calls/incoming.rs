@@ -31,6 +31,7 @@ impl<'a, View> Context<'a, View> {
         let package_global_only = target.receiver.is_none();
         let fingerprint = Fingerprint::new(target.name.as_bytes());
         for (candidate, stub) in candidates {
+            self.check_cancelled()?;
             if !stub.identifiers.may_contain_fingerprint(fingerprint) {
                 continue;
             }
@@ -56,6 +57,7 @@ impl<'a, View> Context<'a, View> {
                 lexical_name_spans(&source, stub, &target.name)
             };
             for span in spans {
+                self.check_cancelled()?;
                 if candidate == file && span.start == target.start {
                     continue;
                 }

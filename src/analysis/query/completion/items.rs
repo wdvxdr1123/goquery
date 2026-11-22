@@ -23,7 +23,7 @@ pub(super) fn project<'a, 'workspace>(
     context: &PresentationContext<'_, 'workspace>,
     sema: &mut SemanticSession<'workspace>,
     mut render_documentation: Option<&mut dyn FnMut(&str) -> String>,
-) -> Vec<Item> {
+) -> Result<Vec<Item>, (i32, String)> {
     let mut ranked: Vec<_> = candidates.enumerate().collect();
     ranked.sort_by(|(_, (_, a)), (_, (_, b))| {
         a.origin()
@@ -35,6 +35,7 @@ pub(super) fn project<'a, 'workspace>(
     let mut documentation_bytes = 0;
     let file = context.doc.file();
     for group in ranked.chunk_by(|(_, (_, a)), (_, (_, b))| a.origin() == b.origin()) {
+        context.doc.check_cancelled()?;
         let origin = group[0].1.1.origin();
         let has_members = group
             .iter()
@@ -180,7 +181,7 @@ pub(super) fn project<'a, 'workspace>(
         }
     }
     results.sort_by_key(|(rank, _)| *rank);
-    results.into_iter().map(|(_, item)| item).collect()
+    Ok(results.into_iter().map(|(_, item)| item).collect())
 }
 
 fn method_receiver<'a>(candidate: &Candidate<'a>) -> Option<&'a str> {

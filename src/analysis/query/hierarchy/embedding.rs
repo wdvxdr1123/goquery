@@ -37,7 +37,9 @@ impl<'a, View> Context<'a, View> {
                 candidates.len(),
             );
             for (path, stub) in candidates {
+                self.check_cancelled()?;
                 for symbol in &stub.symbols {
+                    self.check_cancelled()?;
                     let Some(info) = &symbol.type_info else {
                         continue;
                     };

@@ -14,6 +14,7 @@ mod ty;
 mod view;
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use crate::analysis::engine::check::decls::DeclTable;
 #[cfg(test)]
@@ -66,6 +67,7 @@ pub(crate) struct SemanticSession<'a> {
     failed: Option<(&'a Path, [u32; 2], RegionCoverage)>,
     parsed_body: Option<bodies::ParsedBody<'a>>,
     cached_completion: Option<completion::CachedCompletionSelections<'a>>,
+    cancellation: Option<&'a AtomicBool>,
 }
 
 impl<'a> SemanticSession<'a> {
@@ -79,7 +81,17 @@ impl<'a> SemanticSession<'a> {
             failed: None,
             parsed_body: None,
             cached_completion: None,
+            cancellation: None,
         }
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancellation: Option<&'a AtomicBool>) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<(), (i32, String)> {
+        crate::error::check_cancelled(self.cancellation)
     }
 
     pub(super) fn canonical_decl(&self, declaration: DeclId<'_>) -> Option<DeclId<'a>> {

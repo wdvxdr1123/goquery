@@ -493,6 +493,7 @@ impl<'a, View> Context<'a, View> {
         }
         let loop_phase = Instant::now();
         for (path, stub) in &self.workspace.files {
+            self.check_cancelled()?;
             let file_phase = self.workspace.trace.queries.then(Instant::now);
             if self.workspace.is_detached(path) != detached_target
                 || !self.workspace.hierarchy_scope(file, path)
@@ -530,6 +531,7 @@ impl<'a, View> Context<'a, View> {
                 }
             }
             for candidate in stub.symbols.iter().filter(|symbol| symbol.is_type()) {
+                self.check_cancelled()?;
                 if self.workspace.trace.queries {
                     types_seen += 1;
                 }

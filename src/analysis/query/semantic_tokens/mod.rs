@@ -241,10 +241,11 @@ impl<'a> Context<'a> {
                 }
                 name_idx += 1;
             }
-        });
+        })?;
         if let Some(err) = region_error {
             return Err(err);
         }
+        doc.check_cancelled()?;
 
         if let Some(mut pkg) = sema.package_view(file, source) {
             let state = ClassifyEnv {

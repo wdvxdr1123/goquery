@@ -28,6 +28,7 @@ impl<'a, View> Context<'a, View> {
             return Ok(finish(groups));
         }
 
+        self.check_cancelled()?;
         self.with_sema(|sema| {
             let Some(interned_file) = sema.intern_file(file) else {
                 return Ok(finish(groups));

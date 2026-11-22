@@ -18,7 +18,7 @@ pub(super) fn execute(context: &mut Context<'_>) -> Result<Value, (i32, String)>
     if context.is_detached() {
         return Ok(json!([]));
     }
-    let rows = diagnostics::diagnostics(context);
+    let rows = diagnostics::diagnostics(context)?;
     let map = SourceMap::new(context.source());
     let uri = workspace::uri(context.file());
     let mut items = Vec::with_capacity(rows.len());

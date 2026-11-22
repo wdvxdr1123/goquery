@@ -602,6 +602,7 @@ impl<'a> Context<'a> {
         let mut previous = None;
         let mut next = tokens.next();
         while let Some(token) = next {
+            self.check_cancelled()?;
             let following = tokens.next();
             if token.kind == TokenKind::Ident
                 && &source[token.span.clone()] == old_name
@@ -982,6 +983,7 @@ impl<'a> Context<'a> {
             })
             .collect();
         for (method_file, symbol) in methods {
+            self.check_cancelled()?;
             if symbol.receiver.as_deref() != Some(owner) {
                 continue;
             }
@@ -1048,6 +1050,7 @@ impl<'a> Context<'a> {
         candidates.retain(|(candidate, _)| scope.contains(candidate, target_file));
         let target_import = workspace.import_path(target_file);
         for (file, stub) in candidates {
+            self.check_cancelled()?;
             let qualifier = stub
                 .imports
                 .iter()
@@ -1374,6 +1377,7 @@ impl<'a> Context<'a> {
         let mut edits = Vec::new();
         let mut seen = HashSet::new();
         for candidate in candidates {
+            self.check_cancelled()?;
             if !seen.insert(candidate.as_path()) {
                 continue;
             }

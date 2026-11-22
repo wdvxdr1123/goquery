@@ -21,7 +21,7 @@ use crate::workspace::Workspace;
 pub(crate) use format::collect_region_format_directives;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 const HIGHLIGHT_MASK: RecordMask = RecordMask::DEFS
     .union(RecordMask::USES)
@@ -84,12 +84,12 @@ impl<'a> Context<'a> {
     pub(crate) fn document_highlights(
         &mut self,
         offset: usize,
-        cancellation: Option<&AtomicBool>,
     ) -> Result<Option<Vec<HighlightRow>>, (i32, String)> {
         let (doc, sema) = self.split();
         let workspace = doc.workspace();
         let file = doc.file();
         let source = doc.source();
+        let cancellation = doc.cancellation();
         let Some(selection) = identifier_at(source, offset) else {
             return Ok(format_highlights(workspace, sema, file, source, offset));
         };
@@ -195,7 +195,7 @@ impl<'a> Context<'a> {
             HIGHLIGHT_MASK,
             in_cursor_region,
             |view| visit_region(view, &mut candidates, &mut collector, &mut aborted),
-        );
+        )?;
         crate::error::check_cancelled(cancellation)?;
         if aborted || collector.exhausted {
             return Ok(None);
@@ -233,7 +233,7 @@ impl<'a> Context<'a> {
                             !in_cursor_region([rs, re]) && has_span_in(&phase2_spans, rs, re)
                         },
                         |view| visit_region(view, &mut candidates, &mut collector, &mut aborted),
-                    );
+                    )?;
                     crate::error::check_cancelled(cancellation)?;
                     if aborted || collector.exhausted {
                         return Ok(None);
