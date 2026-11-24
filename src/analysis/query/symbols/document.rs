@@ -4,7 +4,9 @@
 //! aggregate members are read from the current source on demand and formatted
 //! with the go/types `ExprString` normalization. No syntax tree is retained.
 use super::super::{Context, SourceRange};
-use crate::syntax::{Lexer, SymbolKind, TokenKind};
+use crate::syntax::{
+    FormatOptions, Lexer, SymbolKind, TokenKind, format_signature, format_type_syntax,
+};
 use crate::text::SourceMap;
 use std::ops::Range;
 
@@ -494,86 +496,22 @@ fn embedded_ident(source: &str, span: &Range<usize>) -> Option<(String, Range<us
     ))
 }
 
+fn format_options(budget: &Budget, depth: usize) -> FormatOptions {
+    FormatOptions::expr_string()
+        .with_byte_limit(budget.bytes)
+        .with_depth_limit(MAX_DEPTH.saturating_sub(depth))
+        .with_step_limit(budget.tokens)
+}
+
 fn signature_text(
     source: &str,
     signature: &crate::syntax::Signature,
     budget: &mut Budget,
     depth: usize,
 ) -> Option<String> {
-    let mut out = String::new();
-    budget.write(&mut out, "(")?;
-    let parameters = field_list_text(source, &signature.parameters, budget, depth)?;
-    budget.write(&mut out, &parameters)?;
-    budget.write(&mut out, ")")?;
-    write_results(source, signature, &mut out, budget, depth)?;
-    Some(out)
-}
-
-fn write_results(
-    source: &str,
-    signature: &crate::syntax::Signature,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    match signature.results.as_slice() {
-        [] => {}
-        [result] if result.name.is_none() => {
-            budget.write(out, " ")?;
-            let text = type_text(source, &result.annotation, budget, depth + 1)?;
-            budget.write(out, &text)?;
-        }
-        results => {
-            budget.write(out, " (")?;
-            let results = field_list_text(source, results, budget, depth)?;
-            budget.write(out, &results)?;
-            budget.write(out, ")")?;
-        }
-    }
-    Some(())
-}
-
-/// go/types `writeFieldList` with `", "` separators and grouped names.
-fn field_list_text(
-    source: &str,
-    parameters: &[crate::syntax::Parameter],
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<String> {
-    let mut out = String::new();
-    let mut index = 0;
-    while index < parameters.len() {
-        let first = &parameters[index];
-        let mut end = index + 1;
-        if first.name.is_some() {
-            while end < parameters.len()
-                && parameters[end].name.is_some()
-                && parameters[end].annotation == first.annotation
-                && parameters[end].variadic == first.variadic
-            {
-                end += 1;
-            }
-        }
-        if index != 0 {
-            budget.write(&mut out, ", ")?;
-        }
-        if first.name.is_some() {
-            for (slot, parameter) in parameters[index..end].iter().enumerate() {
-                if slot != 0 {
-                    budget.write(&mut out, ", ")?;
-                }
-                let name = parameter.name.as_ref()?;
-                budget.write(&mut out, source.get(name.clone())?)?;
-            }
-            budget.write(&mut out, " ")?;
-        }
-        if first.variadic {
-            budget.write(&mut out, "...")?;
-        }
-        let text = type_text(source, &first.annotation, budget, depth + 1)?;
-        budget.write(&mut out, &text)?;
-        index = end;
-    }
+    let options = format_options(budget, depth);
+    let out = format_signature(source, signature, options)?;
+    budget.take(signature.parameters.len() + signature.results.len() + 1)?;
     Some(out)
 }
 
@@ -583,15 +521,23 @@ fn type_text(
     budget: &mut Budget,
     depth: usize,
 ) -> Option<String> {
-    let mut cursor = Cursor::new(source, span, budget)?;
-    let mut out = String::new();
-    format_constraint(&mut cursor, &mut out, budget, depth)?;
-    cursor.finish()?;
+    if span.start > span.end || span.end > source.len() || span.len() > MAX_TEXT_SPAN {
+        return None;
+    }
+    let text = source.get(span.clone())?;
+    let parsed = crate::syntax::parse_constraint(text);
+    if !parsed.diagnostics().is_empty() {
+        return None;
+    }
+    let options = format_options(budget, depth);
+    let out = format_type_syntax(text, &parsed, options)?;
+    budget.take(parsed.tree_nodes().len().max(1))?;
+    budget.bytes = budget.bytes.checked_sub(out.len())?;
     Some(out)
 }
 
-/// Interface members store the signature without its `func` keyword; gopls
-/// prints `types.ExprString` of the field type, so restore it for parsing.
+/// Interface members store the signature without its `func` keyword; parse it
+/// directly as a method signature and format with `ExprString` normalization.
 fn interface_signature_text(
     source: &str,
     span: &Range<usize>,
@@ -599,496 +545,12 @@ fn interface_signature_text(
     depth: usize,
 ) -> Option<String> {
     let text = source.get(span.clone())?;
-    let mut prepared = String::with_capacity(text.len() + 4);
-    prepared.push_str("func");
-    prepared.push_str(text);
-    let signature = crate::syntax::parse_literal_signature(&prepared);
-    if !signature.diagnostics.is_empty() {
+    if text.len() > MAX_TEXT_SPAN {
         return None;
     }
-    signature_text(&prepared, &signature, budget, depth)
-}
-
-#[derive(Clone)]
-struct Tok {
-    kind: TokenKind,
-    span: Range<usize>,
-}
-
-struct Cursor<'s> {
-    source: &'s str,
-    tokens: Vec<Tok>,
-    index: usize,
-}
-
-impl<'s> Cursor<'s> {
-    fn new(source: &'s str, span: &Range<usize>, budget: &mut Budget) -> Option<Self> {
-        if span.start > span.end || span.end > source.len() || span.len() > MAX_TEXT_SPAN {
-            return None;
-        }
-        let mut tokens = Vec::new();
-        for token in Lexer::new(&source[span.clone()]) {
-            if matches!(token.kind, TokenKind::Comment | TokenKind::Semicolon) {
-                continue;
-            }
-            budget.take(1)?;
-            tokens.push(Tok {
-                kind: token.kind,
-                span: span.start + token.span.start..span.start + token.span.end,
-            });
-        }
-        Some(Self {
-            source,
-            tokens,
-            index: 0,
-        })
-    }
-
-    fn peek(&self) -> Option<TokenKind> {
-        self.tokens.get(self.index).map(|token| token.kind)
-    }
-
-    fn next(&mut self) -> Option<Tok> {
-        let token = self.tokens.get(self.index)?.clone();
-        self.index += 1;
-        Some(token)
-    }
-
-    fn write(&self, out: &mut String, token: &Tok, budget: &mut Budget) -> Option<()> {
-        budget.write(out, self.source.get(token.span.clone())?)
-    }
-
-    fn skip_to(&mut self, end: usize) {
-        while self
-            .tokens
-            .get(self.index)
-            .is_some_and(|token| token.span.start < end)
-        {
-            self.index += 1;
-        }
-    }
-
-    fn finish(self) -> Option<()> {
-        (self.index == self.tokens.len()).then_some(())
-    }
-}
-
-fn expect(cursor: &mut Cursor<'_>, kind: TokenKind, out: &mut String, text: &str) -> Option<()> {
-    cursor.next().filter(|token| token.kind == kind)?;
-    out.push_str(text);
-    Some(())
-}
-
-/// One interface constraint: type terms joined by `|`.
-fn format_constraint(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    format_type(cursor, out, budget, depth)?;
-    while cursor.peek() == Some(TokenKind::Or) {
-        cursor.next();
-        budget.write(out, " | ")?;
-        format_type(cursor, out, budget, depth)?;
-    }
-    Some(())
-}
-
-fn format_type(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    if depth >= MAX_DEPTH {
+    let signature = crate::syntax::parse_method_signature(text);
+    if !signature.diagnostics().is_empty() {
         return None;
     }
-    let token = cursor.next()?;
-    match token.kind {
-        TokenKind::Mul => {
-            budget.write(out, "*")?;
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        TokenKind::LBrack => {
-            match cursor.peek() {
-                Some(TokenKind::RBrack) => {
-                    cursor.next();
-                    budget.write(out, "[]")?;
-                }
-                Some(TokenKind::Ellipsis) => {
-                    cursor.next();
-                    expect(cursor, TokenKind::RBrack, out, "[...]")?;
-                }
-                _ => {
-                    budget.write(out, "[")?;
-                    format_expr(cursor, out, budget, depth + 1)?;
-                    expect(cursor, TokenKind::RBrack, out, "]")?;
-                }
-            }
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        TokenKind::Map => {
-            budget.write(out, "map[")?;
-            cursor
-                .next()
-                .filter(|token| token.kind == TokenKind::LBrack)?;
-            format_type(cursor, out, budget, depth + 1)?;
-            expect(cursor, TokenKind::RBrack, out, "]")?;
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        TokenKind::Chan => {
-            if cursor.peek() == Some(TokenKind::Arrow) {
-                cursor.next();
-                budget.write(out, "chan<- ")?;
-            } else {
-                budget.write(out, "chan ")?;
-            }
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        TokenKind::Arrow => {
-            cursor
-                .next()
-                .filter(|token| token.kind == TokenKind::Chan)?;
-            budget.write(out, "<-chan ")?;
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        TokenKind::Func => format_function_type(cursor, out, budget, depth + 1)?,
-        TokenKind::Struct => format_aggregate(cursor, out, budget, depth + 1, false)?,
-        TokenKind::Interface => format_aggregate(cursor, out, budget, depth + 1, true)?,
-        TokenKind::LParen => {
-            budget.write(out, "(")?;
-            format_type(cursor, out, budget, depth + 1)?;
-            expect(cursor, TokenKind::RParen, out, ")")?;
-        }
-        TokenKind::Tilde => {
-            budget.write(out, "~")?;
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        TokenKind::Ident => {
-            cursor.write(out, &token, budget)?;
-            if cursor.peek() == Some(TokenKind::Period) {
-                cursor.next();
-                let field = cursor
-                    .next()
-                    .filter(|token| token.kind == TokenKind::Ident)?;
-                budget.write(out, ".")?;
-                cursor.write(out, &field, budget)?;
-            }
-            if cursor.peek() == Some(TokenKind::LBrack) {
-                cursor.next();
-                budget.write(out, "[")?;
-                loop {
-                    format_type(cursor, out, budget, depth + 1)?;
-                    if cursor.peek() != Some(TokenKind::Comma) {
-                        break;
-                    }
-                    cursor.next();
-                    budget.write(out, ", ")?;
-                }
-                expect(cursor, TokenKind::RBrack, out, "]")?;
-            }
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
-/// go/types `ExprString` of a struct/interface literal: full field list text.
-fn format_aggregate(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-    interface: bool,
-) -> Option<()> {
-    let start = cursor
-        .tokens
-        .get(cursor.index.checked_sub(1)?)
-        .map(|token| token.span.start)?;
-    let prefix = crate::syntax::parse_type_prefix(cursor.source.get(start..)?);
-    if !prefix.diagnostics.is_empty() {
-        return None;
-    }
-    let end = start + prefix.span.end;
-    let mut tokens = Lexer::new(cursor.source.get(start..end)?).peekable();
-    tokens.next();
-    let container = tokens.next()?.span.start;
-    budget.write(out, if interface { "interface{" } else { "struct{" })?;
-    let mut first = true;
-    if interface {
-        for member in prefix
-            .interface_members
-            .iter()
-            .filter(|member| member.container == container)
-        {
-            if !first {
-                budget.write(out, "; ")?;
-            }
-            first = false;
-            let annotation = start + member.annotation.start..start + member.annotation.end;
-            if let Some(name) = member.name.as_ref() {
-                budget.write(
-                    out,
-                    cursor.source.get(start + name.start..start + name.end)?,
-                )?;
-                let signature =
-                    interface_signature_text(cursor.source, &annotation, budget, depth + 1)?;
-                budget.write(out, &signature)?;
-            } else {
-                let text = type_text(cursor.source, &annotation, budget, depth + 1)?;
-                budget.write(out, &text)?;
-            }
-        }
-    } else {
-        let fields: Vec<_> = prefix
-            .fields
-            .iter()
-            .filter(|field| field.container == container)
-            .collect();
-        let mut index = 0;
-        while index < fields.len() {
-            let field = fields[index];
-            let mut end = index + 1;
-            while end < fields.len()
-                && fields[end].embedded == field.embedded
-                && fields[end].annotation == field.annotation
-            {
-                end += 1;
-            }
-            if !first {
-                budget.write(out, "; ")?;
-            }
-            first = false;
-            let annotation = start + field.annotation.start..start + field.annotation.end;
-            let text = type_text(cursor.source, &annotation, budget, depth + 1)?;
-            if field.embedded {
-                budget.write(out, &text)?;
-            } else {
-                for (slot, entry) in fields[index..end].iter().enumerate() {
-                    if slot != 0 {
-                        budget.write(out, ", ")?;
-                    }
-                    budget.write(
-                        out,
-                        cursor
-                            .source
-                            .get(start + entry.name.start..start + entry.name.end)?,
-                    )?;
-                }
-                budget.write(out, " ")?;
-                budget.write(out, &text)?;
-            }
-            index = end;
-        }
-    }
-    budget.write(out, "}")?;
-    cursor.skip_to(end);
-    Some(())
-}
-
-fn format_function_type(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    let start = cursor
-        .tokens
-        .get(cursor.index.checked_sub(1)?)
-        .map(|token| token.span.start)?;
-    let prefix = crate::syntax::parse_type_prefix(cursor.source.get(start..)?);
-    if !prefix.diagnostics.is_empty() {
-        return None;
-    }
-    let end = start + prefix.span.end;
-    let text = cursor.source.get(start..end)?;
-    let signature = crate::syntax::parse_literal_signature(text);
-    if !signature.diagnostics.is_empty() {
-        return None;
-    }
-    budget.write(out, "func")?;
-    let formatted = signature_text(text, &signature, budget, depth + 1)?;
-    budget.write(out, &formatted)?;
-    cursor.skip_to(end);
-    Some(())
-}
-
-fn format_expr(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    if depth >= MAX_DEPTH {
-        return None;
-    }
-    format_unary(cursor, out, budget, depth + 1)?;
-    while let Some(kind) = cursor.peek() {
-        if !binary(kind) {
-            break;
-        }
-        let token = cursor.next()?;
-        budget.write(out, " ")?;
-        cursor.write(out, &token, budget)?;
-        budget.write(out, " ")?;
-        format_unary(cursor, out, budget, depth + 1)?;
-    }
-    Some(())
-}
-
-fn format_unary(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    if depth >= MAX_DEPTH {
-        return None;
-    }
-    match cursor.peek()? {
-        TokenKind::Add
-        | TokenKind::Sub
-        | TokenKind::Not
-        | TokenKind::Xor
-        | TokenKind::Mul
-        | TokenKind::And
-        | TokenKind::Arrow => {
-            let token = cursor.next()?;
-            cursor.write(out, &token, budget)?;
-            format_unary(cursor, out, budget, depth + 1)
-        }
-        _ => {
-            format_primary(cursor, out, budget, depth + 1)?;
-            format_postfix(cursor, out, budget, depth + 1)
-        }
-    }
-}
-
-fn format_primary(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    let token = cursor.next()?;
-    match token.kind {
-        TokenKind::Ident => {
-            cursor.write(out, &token, budget)?;
-            if cursor.peek() == Some(TokenKind::Period) {
-                cursor.next();
-                let field = cursor
-                    .next()
-                    .filter(|token| token.kind == TokenKind::Ident)?;
-                budget.write(out, ".")?;
-                cursor.write(out, &field, budget)?;
-            }
-        }
-        TokenKind::Int
-        | TokenKind::Float
-        | TokenKind::Imag
-        | TokenKind::Char
-        | TokenKind::String => cursor.write(out, &token, budget)?,
-        TokenKind::LParen => {
-            budget.write(out, "(")?;
-            format_expr(cursor, out, budget, depth + 1)?;
-            expect(cursor, TokenKind::RParen, out, ")")?;
-        }
-        TokenKind::LBrack
-        | TokenKind::Map
-        | TokenKind::Chan
-        | TokenKind::Func
-        | TokenKind::Struct
-        | TokenKind::Interface
-        | TokenKind::Mul
-        | TokenKind::Arrow => {
-            cursor.index = cursor.index.checked_sub(1)?;
-            format_type(cursor, out, budget, depth + 1)?;
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
-fn format_postfix(
-    cursor: &mut Cursor<'_>,
-    out: &mut String,
-    budget: &mut Budget,
-    depth: usize,
-) -> Option<()> {
-    loop {
-        match cursor.peek() {
-            Some(TokenKind::Period) => {
-                cursor.next();
-                let field = cursor
-                    .next()
-                    .filter(|token| token.kind == TokenKind::Ident)?;
-                budget.write(out, ".")?;
-                cursor.write(out, &field, budget)?;
-            }
-            Some(TokenKind::LParen) => {
-                cursor.next();
-                budget.write(out, "(")?;
-                if cursor.peek() != Some(TokenKind::RParen) {
-                    loop {
-                        format_expr(cursor, out, budget, depth + 1)?;
-                        if cursor.peek() == Some(TokenKind::Ellipsis) {
-                            cursor.next();
-                            budget.write(out, "...")?;
-                            break;
-                        }
-                        if cursor.peek() != Some(TokenKind::Comma) {
-                            break;
-                        }
-                        cursor.next();
-                        budget.write(out, ", ")?;
-                    }
-                }
-                expect(cursor, TokenKind::RParen, out, ")")?;
-            }
-            Some(TokenKind::LBrack) => {
-                cursor.next();
-                budget.write(out, "[")?;
-                if cursor.peek() != Some(TokenKind::Colon) {
-                    format_expr(cursor, out, budget, depth + 1)?;
-                }
-                let mut colons = 0;
-                while colons < 2 && cursor.peek() == Some(TokenKind::Colon) {
-                    cursor.next();
-                    budget.write(out, ":")?;
-                    colons += 1;
-                    if cursor.peek() != Some(TokenKind::RBrack) {
-                        format_expr(cursor, out, budget, depth + 1)?;
-                    }
-                }
-                expect(cursor, TokenKind::RBrack, out, "]")?;
-            }
-            _ => return Some(()),
-        }
-    }
-}
-
-fn binary(kind: TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::Add
-            | TokenKind::Sub
-            | TokenKind::Mul
-            | TokenKind::Quo
-            | TokenKind::Rem
-            | TokenKind::And
-            | TokenKind::Or
-            | TokenKind::Xor
-            | TokenKind::Shl
-            | TokenKind::Shr
-            | TokenKind::AndNot
-            | TokenKind::Land
-            | TokenKind::Lor
-            | TokenKind::Eql
-            | TokenKind::Neq
-            | TokenKind::Lss
-            | TokenKind::Leq
-            | TokenKind::Gtr
-            | TokenKind::Geq
-    )
+    signature_text(text, &signature, budget, depth)
 }

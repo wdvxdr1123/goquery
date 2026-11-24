@@ -2,6 +2,7 @@
 //! Declaration extraction streams tokens and skips bodies without building trees.
 //! No parser framework, workspace, or LSP dependencies.
 mod ast;
+pub mod format;
 mod lexer;
 mod literal;
 mod parser;
@@ -19,6 +20,12 @@ pub use ast::{
 pub use ast::{Diagnostic, Expr, ExprId, ExprKind, ExpressionTree, Stub, Symbol, SymbolKind};
 pub use ast::{Parameter, Signature};
 pub use ast::{TypeConstructor, TypeInfo, TypeTarget};
+pub use format::{
+    AggregateLayout, ExprSpacing, FormatOptions, TagFormat, format_expr_node,
+    format_expression_tree, format_sig_node, format_signature, format_signature_params,
+    format_signature_results, format_type_node, format_type_params, format_type_syntax,
+    strip_comments,
+};
 pub use lexer::{Lexer, is_exported_name, is_identifier_continue, is_identifier_start};
 pub use literal::decode_import_path;
 pub use literal::decode_rune_literal;

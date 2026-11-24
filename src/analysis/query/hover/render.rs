@@ -152,43 +152,82 @@ pub(super) fn replace_invalid_qualified(
     output
 }
 
-/// `types.TypeString`-style anonymous aggregate spacing and separator trimming.
+/// `types.TypeString`-style normalization via the unified AST syntax formatter,
+/// with a minimal whitespace/comment fallback for non-Go or partial text
+/// (e.g. `untyped int`, `invalid type`, or malformed editor buffers).
 pub(super) fn normalize_type(text: &str) -> String {
-    let text = strip_comments(text);
-    let text = canonical_multiline_aggregates(&text);
-    let mut output = collapse_whitespace(&text);
-    output = outside_literals(&output, |text| {
-        text.replace("struct {", "struct{")
-            .replace("struct{ ", "struct{")
-            .replace("interface {", "interface{")
-            .replace("interface{ ", "interface{")
-    });
-    output = outside_literals(&output, |text| {
-        let mut text = text.to_owned();
-        while text.contains("; }") {
-            text = text.replace("; }", "}");
-        }
-        text.replace(" }", "}")
-    });
-    output = canonical_array_lengths(&output);
-    output = canonical_tags(&output);
-    output = expand_grouped_fields(&output);
-    output.trim().to_owned()
+    let parsed = crate::syntax::parse_constraint(text);
+    if parsed.diagnostics().is_empty()
+        && let Some(formatted) = crate::syntax::format_type_syntax(
+            text,
+            &parsed,
+            crate::syntax::FormatOptions::type_string(),
+        )
+    {
+        return formatted;
+    }
+    normalize_fallback(text)
 }
 
-/// Apply spelling-only presentation changes to code, preserving literal tokens.
-fn outside_literals(text: &str, mut transform: impl FnMut(&str) -> String) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut start = 0;
-    for token in crate::syntax::Lexer::new(text)
-        .filter(|token| matches!(token.kind, TokenKind::String | TokenKind::Char))
-    {
-        output.push_str(&transform(&text[start..token.span.start]));
-        output.push_str(&text[token.span.clone()]);
-        start = token.span.end;
+/// Normalize a function or method signature label (`Name(params) results` or
+/// `func(params) results`) with `types.TypeString` semantics.
+pub(super) fn normalize_signature(text: &str) -> String {
+    let mut tokens = crate::syntax::Lexer::new(text).peekable();
+    match tokens.peek().map(|token| token.kind) {
+        Some(TokenKind::Func) => return normalize_type(text),
+        Some(TokenKind::LParen) => {
+            let parsed = crate::syntax::parse_method_signature(text);
+            if parsed.diagnostics().is_empty()
+                && let Some(formatted) = crate::syntax::format_signature(
+                    text,
+                    &parsed,
+                    crate::syntax::FormatOptions::type_string(),
+                )
+            {
+                return formatted;
+            }
+        }
+        Some(TokenKind::Ident) => {
+            tokens.next();
+            if tokens
+                .peek()
+                .is_some_and(|token| token.kind == TokenKind::Period)
+            {
+                tokens.next();
+                if tokens
+                    .peek()
+                    .is_some_and(|token| token.kind == TokenKind::Ident)
+                {
+                    tokens.next();
+                }
+            }
+            if let Some(open) = tokens
+                .peek()
+                .filter(|token| token.kind == TokenKind::LParen)
+            {
+                let prefix = text[..open.span.start].trim();
+                let sig_text = &text[open.span.start..];
+                let parsed = crate::syntax::parse_method_signature(sig_text);
+                if parsed.diagnostics().is_empty()
+                    && let Some(formatted) = crate::syntax::format_signature(
+                        sig_text,
+                        &parsed,
+                        crate::syntax::FormatOptions::type_string(),
+                    )
+                {
+                    return format!("{prefix}{formatted}");
+                }
+            }
+        }
+        _ => {}
     }
-    output.push_str(&transform(&text[start..]));
-    output
+    normalize_fallback(text)
+}
+
+/// Minimal fallback when input does not parse cleanly as Go type/signature syntax.
+fn normalize_fallback(text: &str) -> String {
+    let stripped = crate::syntax::strip_comments(text);
+    collapse_whitespace(&stripped).trim().to_owned()
 }
 
 /// At a quote, use the shared lexer to skip escaped and multiline literals.
@@ -197,258 +236,6 @@ fn literal_end(text: &str, index: usize) -> Option<usize> {
         .then(|| crate::syntax::Lexer::new(&text[index..]).next())
         .flatten()
         .map(|token| index + token.span.end)
-}
-
-/// `types.TypeString` expands grouped struct/interface field names.
-fn expand_grouped_fields(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let aggregate = crate::syntax::Lexer::new(&text[index..]).find_map(|token| {
-            let keyword = match token.kind {
-                TokenKind::Struct => "struct{",
-                TokenKind::Interface => "interface{",
-                _ => return None,
-            };
-            let start = index + token.span.start;
-            text[start..]
-                .starts_with(keyword)
-                .then_some((start, keyword))
-        });
-        let Some((start, keyword)) = aggregate else {
-            output.push_str(&text[index..]);
-            break;
-        };
-        output.push_str(&text[index..start]);
-        let open = start + keyword.len() - 1;
-        let Some(close) = matching_brace(text, open) else {
-            output.push_str(&text[start..]);
-            break;
-        };
-        output.push_str(keyword);
-        let body = &text[open + 1..close];
-        let segments: Vec<&str> = split_top_level(body, ';');
-        let mut expanded = Vec::new();
-        for segment in segments {
-            if !segment.trim().is_empty() {
-                expand_grouped_segment(segment, &mut expanded);
-            }
-        }
-        output.push_str(&expanded.join("; "));
-        output.push('}');
-        index = close + 1;
-    }
-    output
-}
-
-fn expand_grouped_segment(segment: &str, out: &mut Vec<String>) {
-    let trimmed = segment.trim();
-    let mut names = Vec::new();
-    let mut tokens = crate::syntax::Lexer::new(trimmed).peekable();
-    let mut end = 0;
-    while let Some(token) = tokens.next() {
-        if token.kind != TokenKind::Ident {
-            break;
-        }
-        names.push(&trimmed[token.span.clone()]);
-        end = token.span.end;
-        if tokens
-            .peek()
-            .is_none_or(|token| token.kind != TokenKind::Comma)
-        {
-            break;
-        }
-        tokens.next();
-    }
-    if names.len() < 2 {
-        out.push(trimmed.to_owned());
-        return;
-    }
-    let rest = trimmed[end..].trim_start();
-    if rest.is_empty() {
-        out.push(trimmed.to_owned());
-        return;
-    }
-    for name in names {
-        out.push(format!("{name} {rest}"));
-    }
-}
-
-use crate::analysis::query::signatures::label::strip_comments;
-
-/// `types.TypeString` renders struct tags as interpreted Go strings.
-fn canonical_tags(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut start = 0;
-    for token in crate::syntax::Lexer::new(text).filter(|token| token.kind == TokenKind::String) {
-        output.push_str(&text[start..token.span.start]);
-        let literal = &text[token.span.clone()];
-        match crate::syntax::decode_string_literal(literal) {
-            Some(decoded) => output.push_str(&super::value::quote_bytes(&decoded)),
-            None => output.push_str(literal),
-        }
-        start = token.span.end;
-    }
-    output.push_str(&text[start..]);
-    output
-}
-
-/// Rewrite multiline struct/interface bodies as single-line `;`-separated ones.
-fn canonical_multiline_aggregates(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(end) = literal_end(text, index) {
-            output.push_str(&text[index..end]);
-            index = end;
-            continue;
-        }
-        if text[index..].starts_with("struct")
-            && bytes
-                .get(index + 6)
-                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-        {
-            let mut open = index + 6;
-            while bytes.get(open) == Some(&b' ') {
-                open += 1;
-            }
-            if bytes.get(open) == Some(&b'{')
-                && let Some(close) = matching_brace(text, open)
-            {
-                let body = &text[open + 1..close];
-                output.push_str("struct{");
-                output.push_str(&aggregate_body(&canonical_multiline_aggregates(body)));
-                output.push('}');
-                index = close + 1;
-                continue;
-            }
-        }
-        if text[index..].starts_with("interface")
-            && bytes
-                .get(index + 9)
-                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-        {
-            let mut open = index + 9;
-            while bytes.get(open) == Some(&b' ') {
-                open += 1;
-            }
-            if bytes.get(open) == Some(&b'{')
-                && let Some(close) = matching_brace(text, open)
-            {
-                let body = &text[open + 1..close];
-                output.push_str("interface{");
-                output.push_str(&aggregate_body(&canonical_multiline_aggregates(body)));
-                output.push('}');
-                index = close + 1;
-                continue;
-            }
-        }
-        let ch = text[index..].chars().next().unwrap_or('\0');
-        output.push(ch);
-        index += ch.len_utf8();
-    }
-    output
-}
-
-fn aggregate_body(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let parts: Vec<String> = split_top_level(trimmed, ';')
-        .into_iter()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| line.trim_end_matches(';').trim_end().to_owned())
-        .collect();
-    if parts.len() <= 1 {
-        return trimmed.trim_end_matches(';').trim_end().to_owned();
-    }
-    parts.join("; ")
-}
-
-fn matching_brace(text: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (offset, ch) in text[open..].char_indices() {
-        if let Some(active) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' && active != '`' {
-                escaped = true;
-            } else if ch == active {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' | '`' => quote = Some(ch),
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(open + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// `types.TypeString` prints array lengths as decimal constants.
-fn canonical_array_lengths(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(end) = literal_end(text, index) {
-            output.push_str(&text[index..end]);
-            index = end;
-            continue;
-        }
-        if bytes[index] == b'['
-            && let Some(close) = text[index + 1..].find(']')
-        {
-            let inner = &text[index + 1..index + 1 + close];
-            if let Some(value) = array_length(inner) {
-                output.push('[');
-                output.push_str(&value.to_string());
-                output.push(']');
-                index += close + 2;
-                continue;
-            }
-        }
-        let ch = text[index..].chars().next().unwrap_or('\0');
-        output.push(ch);
-        index += ch.len_utf8();
-    }
-    output
-}
-
-fn array_length(text: &str) -> Option<i64> {
-    let text = text.trim();
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let (digits, radix) =
-        if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            (rest, 16)
-        } else if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
-            (rest, 2)
-        } else if let Some(rest) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
-            (rest, 8)
-        } else if text.len() > 1 && text.starts_with('0') {
-            (&text[1..], 8)
-        } else if text.bytes().all(|byte| byte.is_ascii_digit()) {
-            (text, 10)
-        } else {
-            return None;
-        };
-    i64::from_str_radix(&digits.replace('_', ""), radix).ok()
 }
 
 /// Collapse source line breaks/tabs outside string and rune literals.
@@ -480,40 +267,6 @@ fn collapse_whitespace(text: &str) -> String {
         }
     }
     output
-}
-
-/// Expand grouped parameter names inside function types like go/types does.
-pub(super) fn normalize_signature(text: &str) -> String {
-    normalize_type(&expand_function_types(text))
-}
-
-fn expand_function_types(text: &str) -> String {
-    crate::analysis::query::signatures::label::function_types(text)
-        .unwrap_or_else(|| text.to_owned())
-}
-
-fn split_top_level(text: &str, separator: char) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for token in crate::syntax::Lexer::new(text) {
-        match token.kind {
-            TokenKind::LParen | TokenKind::LBrack | TokenKind::LBrace => depth += 1,
-            TokenKind::RParen | TokenKind::RBrack | TokenKind::RBrace => {
-                depth = depth.saturating_sub(1);
-            }
-            kind if depth == 0
-                && (separator == ';' && kind == TokenKind::Semicolon
-                    || separator == ',' && kind == TokenKind::Comma) =>
-            {
-                segments.push(&text[start..token.span.start]);
-                start = token.span.end;
-            }
-            _ => {}
-        }
-    }
-    segments.push(&text[start..]);
-    segments
 }
 
 use super::content::HoverContent;
@@ -717,11 +470,7 @@ pub(super) fn local_by_parts(
                     (!view.is_local_defined_at(def_span[1], qualifier)).then_some(named)
                 })
             };
-            rendered.map(|ty| {
-                let formatted =
-                    crate::analysis::query::signatures::label::function_types(&ty).unwrap_or(ty);
-                format!("var {name} {}", normalize_type(&formatted))
-            })
+            rendered.map(|ty| format!("var {name} {}", normalize_type(&ty)))
         }
     };
     if matches!(kind, LocalDeclKind::Type | LocalDeclKind::TypeParam)

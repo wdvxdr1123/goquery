@@ -155,22 +155,30 @@ pub(super) fn member_presentation(
         {
             return None;
         }
-        let owned_header = annotation
-            .filter(|_| is_method)
-            .map(|annotation| format!("func {annotation}"));
-        let header = header.or(owned_header.as_deref()).or_else(|| {
-            annotation.filter(|annotation| {
-                crate::syntax::Lexer::new(annotation)
-                    .next()
-                    .is_some_and(|token| token.kind == TokenKind::Func)
+        let parsed = if let Some(header) = header {
+            Some((header, crate::syntax::parse_signature(header)))
+        } else if is_method {
+            annotation.map(|annotation| {
+                (
+                    annotation,
+                    crate::syntax::parse_method_signature(annotation),
+                )
             })
-        });
-        let named = header.and_then(|header| {
-            let mut parsed = if member.method.is_some() {
-                crate::syntax::parse_signature(header)
-            } else {
-                crate::syntax::parse_literal_signature(header)
-            };
+        } else {
+            annotation
+                .filter(|annotation| {
+                    crate::syntax::Lexer::new(annotation)
+                        .next()
+                        .is_some_and(|token| token.kind == TokenKind::Func)
+                })
+                .map(|annotation| {
+                    (
+                        annotation,
+                        crate::syntax::parse_literal_signature(annotation),
+                    )
+                })
+        };
+        let named = parsed.and_then(|(header, mut parsed)| {
             if view.method_expression {
                 parsed.parameters.insert(
                     0,
