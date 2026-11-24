@@ -444,6 +444,100 @@ mod tests {
         {
             assert!(std::mem::size_of::<TypeInfo>() <= 88);
             assert!(std::mem::size_of::<IndexedFile>() <= 416);
+            assert!(std::mem::size_of::<super::IndexedSymbol>() <= 120);
         }
+    }
+
+    #[test]
+    fn signature_arity_matches_parse_signature_for_methods_and_rejects_malformed() {
+        let source = "\
+package p
+
+type T struct{}
+const C = 1
+var V int
+
+func PlainFunc(a int) error { return nil }
+func (t *T) Zero() {}
+func (t *T) Prototype(a, b int) (string, error)
+func (t *T) NamedGrouped(a, b int, c string, d ...any) (x, y int, err error) { return }
+func (t *T) UnnamedVariadic(int, ...string) error { return nil }
+func (t *T) OnlyVariadic(...[]byte) {}
+func (t *T) TrailingComma(a *int,) (b string,) { return }
+func (t *T) MethodUnparen() *pkg.Type[int, string] { return nil }
+func (t T) MethodSlice() []byte { return nil }
+func (t *T) MethodArrayStruct() [2]*struct{ a, b int } { return [2]*struct{ a, b int }{} }
+func (t *T) MethodMapIface() map[string]interface{ M(int) } { return nil }
+func (t *T) MethodFuncResult(f func(a, b int) (int, error)) func(...int) (string, error) { return nil }
+func (t *T) MethodChanRecv() <-chan struct{} { return nil }
+func (t *T) MethodChanSend(c chan<- int) chan<- struct{} { return nil }
+func (t *T) MethodGenericUnnamed(Box[int, string], Pair[int]) {}
+func (t *T) MethodNamedArrays(a [2][3]int, b []string, c (int)) (int) { return 0 }
+func (b *Box[T]) GenericRecv(x T) T { return x }
+";
+        let indexed = index_source(source);
+        for sym in &indexed.symbols {
+            if !sym.is_method() {
+                assert_eq!(sym.signature_arity(), None, "non-method {}", sym.name);
+                continue;
+            }
+            let decl = sym.declaration().unwrap();
+            let end = sym.body().map_or(decl.end, |b| b.start);
+            let header = &source[decl.start..end];
+            let parsed = crate::syntax::parse_signature(header);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "expected valid signature for {}: {:?}",
+                sym.name,
+                parsed.diagnostics
+            );
+            let expected = (
+                parsed.parameters.len(),
+                parsed.results.len(),
+                parsed.parameters.last().is_some_and(|p| p.variadic),
+            );
+            assert_eq!(
+                sym.signature_arity(),
+                Some(expected),
+                "arity mismatch for {} ({header})",
+                sym.name
+            );
+        }
+
+        // Malformed method signatures must yield `None` so callers fall back safely.
+        let malformed_cases = [
+            "package p\nfunc (t *T) BadGroupedVariadic(a, b ...int) {}\n",
+            "package p\nfunc (t *T) BadNonFinalVariadic(a ...int, b int) {}\n",
+            "package p\nfunc (t *T) BadMissingType(a int, b) {}\n",
+            "package p\nfunc (t *T) BadMixedNamedUnnamed(a int, *string) {}\n",
+            "package p\nfunc (t *T) BadMixedUnnamedNamed(pkg.T, b int) {}\n",
+            "package p\nfunc (t *T) BadResultVariadic() (...int) {}\n",
+            "package p\nfunc (t *T) BadUnparenMulti() int, error {}\n",
+            "package p\nfunc (t *T) BadUnparenTrailing() int extra {}\n",
+            "package p\nfunc (t *T) BadIncompletePtr() * {}\n",
+            "package p\nfunc (t *T) BadIncompleteMap() map[string] {}\n",
+            "package p\nfunc (t *T) BadConsecutiveComma(int, , string) {}\n",
+            "package p\nfunc (t *T) BadUnclosed(a int\n",
+        ];
+        for case in malformed_cases {
+            let indexed = index_source(case);
+            let sym = indexed
+                .symbols
+                .iter()
+                .find(|s| s.is_method())
+                .expect("method symbol");
+            assert_eq!(
+                sym.signature_arity(),
+                None,
+                "malformed case should return None: {case}"
+            );
+        }
+
+        // Overflow (> 255 parameters) must return `None` instead of truncating.
+        let params: Vec<String> = (0..256).map(|i| format!("p{i} int")).collect();
+        let overflow = format!("package p\nfunc (t *T) Huge({}) {{}}\n", params.join(", "));
+        let indexed = index_source(&overflow);
+        let huge = indexed.symbols.iter().find(|s| s.name == "Huge").unwrap();
+        assert_eq!(huge.signature_arity(), None);
     }
 }

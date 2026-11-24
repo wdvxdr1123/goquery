@@ -16,6 +16,166 @@ const MAX_PKG_METHOD_INDICES: usize = 64;
 const MAX_PKG_METHODS: usize = 4096;
 const MAX_METHOD_HEADERS: usize = 64;
 const MAX_METHOD_HEADER_BYTES: usize = 32 * 1024;
+const MAX_SCRATCH_FILES: usize = 8;
+const MAX_SCRATCH_BYTES: usize = 256 * 1024;
+const MAX_SCRATCH_FILE_BYTES: usize = 64 * 1024;
+const MAX_SLICE_BYTES: usize = 16 * 1024;
+
+struct ScratchEntry<'a> {
+    file: &'a Path,
+    text: Box<str>,
+}
+
+/// Request-scoped bounded LRU cache of closed-file sources.
+/// Dropped automatically at request end so closed files are never retained.
+#[derive(Default)]
+pub(super) struct SourceScratch<'a> {
+    entries: Vec<ScratchEntry<'a>>,
+    bytes: usize,
+}
+
+impl<'a> SourceScratch<'a> {
+    pub(super) fn slice(
+        &mut self,
+        ws: &'a Workspace,
+        file: &Path,
+        span: Range<usize>,
+    ) -> Option<String> {
+        let length = span.end.checked_sub(span.start)?;
+        if length > MAX_SLICE_BYTES {
+            return None;
+        }
+        if let Some(open) = ws.open_source(file) {
+            return open.get(span).map(str::to_owned);
+        }
+        let Some((path, _)) = ws.files.get_key_value(file) else {
+            return ws.source_slice(file, span);
+        };
+        let path = path.as_path();
+        if let Some(pos) = self.entries.iter().position(|entry| entry.file == path) {
+            self.entries[..=pos].rotate_right(1);
+            return self.entries[0].text.get(span).map(str::to_owned);
+        }
+        let mut handle = std::fs::File::open(path).ok()?;
+        let size = handle.metadata().ok()?.len();
+        if size > crate::index::MAX_FILE_BYTES || span.end as u64 > size {
+            return None;
+        }
+        if size as usize <= MAX_SCRATCH_FILE_BYTES {
+            use std::io::Read;
+            let mut source = String::with_capacity(size as usize);
+            if handle
+                .by_ref()
+                .take(MAX_SCRATCH_FILE_BYTES as u64 + 1)
+                .read_to_string(&mut source)
+                .is_ok()
+                && source.len() <= MAX_SCRATCH_FILE_BYTES
+            {
+                let slice = source.get(span).map(str::to_owned);
+                self.insert(path, source.into_boxed_str());
+                return slice;
+            }
+            return Self::read_slice_from_handle(&mut handle, span, length);
+        }
+        Self::read_slice_from_handle(&mut handle, span, length)
+    }
+
+    pub(super) fn prefix(
+        &mut self,
+        ws: &'a Workspace,
+        file: &Path,
+        limit: usize,
+    ) -> Option<String> {
+        let limit = limit.min(crate::index::MAX_FILE_BYTES as usize);
+        if let Some(open) = ws.open_source(file) {
+            return Some(Self::trim_prefix(open, limit).to_owned());
+        }
+        let Some((path, _)) = ws.files.get_key_value(file) else {
+            return ws.source_prefix(file, limit);
+        };
+        let path = path.as_path();
+        if let Some(pos) = self.entries.iter().position(|entry| entry.file == path) {
+            self.entries[..=pos].rotate_right(1);
+            return Some(Self::trim_prefix(&self.entries[0].text, limit).to_owned());
+        }
+        let mut handle = std::fs::File::open(path).ok()?;
+        let size = handle.metadata().ok()?.len();
+        if size > crate::index::MAX_FILE_BYTES {
+            return None;
+        }
+        if size as usize <= MAX_SCRATCH_FILE_BYTES {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut source = String::with_capacity(size as usize);
+            if handle
+                .by_ref()
+                .take(MAX_SCRATCH_FILE_BYTES as u64 + 1)
+                .read_to_string(&mut source)
+                .is_ok()
+                && source.len() <= MAX_SCRATCH_FILE_BYTES
+            {
+                let prefix = Self::trim_prefix(&source, limit).to_owned();
+                self.insert(path, source.into_boxed_str());
+                return Some(prefix);
+            }
+            handle.seek(SeekFrom::Start(0)).ok()?;
+        }
+        Self::read_prefix_from_handle(handle, size, limit)
+    }
+
+    fn insert(&mut self, file: &'a Path, text: Box<str>) {
+        let len = text.len();
+        if len > MAX_SCRATCH_FILE_BYTES || len > MAX_SCRATCH_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|entry| entry.file == file) {
+            let old = self.entries.remove(pos);
+            self.bytes = self.bytes.saturating_sub(old.text.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_SCRATCH_FILES
+                || self.bytes.saturating_add(len) > MAX_SCRATCH_BYTES)
+        {
+            if let Some(evicted) = self.entries.pop() {
+                self.bytes = self.bytes.saturating_sub(evicted.text.len());
+            }
+        }
+        self.bytes = self.bytes.saturating_add(len);
+        self.entries.insert(0, ScratchEntry { file, text });
+    }
+
+    fn read_slice_from_handle(
+        handle: &mut std::fs::File,
+        span: Range<usize>,
+        length: usize,
+    ) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        handle.seek(SeekFrom::Start(span.start as u64)).ok()?;
+        let mut bytes = vec![0u8; length];
+        handle.read_exact(&mut bytes).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    fn read_prefix_from_handle(handle: std::fs::File, length: u64, limit: usize) -> Option<String> {
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity((length as usize).min(limit));
+        handle.take(limit as u64).read_to_end(&mut bytes).ok()?;
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            if error.error_len().is_some() {
+                return None;
+            }
+            bytes.truncate(error.valid_up_to());
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    fn trim_prefix(source: &str, limit: usize) -> &str {
+        let mut end = source.len().min(limit);
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        &source[..end]
+    }
+}
 
 pub(crate) struct PkgMethodIndex<'a> {
     pub(crate) by_recv_and_name: HashMap<(&'a str, &'a str), Vec<DeclId<'a>>>,
@@ -135,6 +295,7 @@ pub(crate) struct FileEnvCache<'a> {
     bytes: usize,
     pkg_methods: HashMap<(&'a Path, &'a str, bool), Option<PkgMethodIndex<'a>>>,
     method_headers: MethodHeaders<'a>,
+    source_scratch: SourceScratch<'a>,
 }
 
 impl<'a> FileEnvCache<'a> {
@@ -146,7 +307,17 @@ impl<'a> FileEnvCache<'a> {
             bytes: 0,
             pkg_methods: HashMap::new(),
             method_headers: MethodHeaders::default(),
+            source_scratch: SourceScratch::default(),
         }
+    }
+
+    pub(crate) fn source_slice(
+        &mut self,
+        ws: &'a Workspace,
+        file: &Path,
+        span: Range<usize>,
+    ) -> Option<String> {
+        self.source_scratch.slice(ws, file, span)
     }
 
     pub(crate) fn pkg_method_index(
@@ -175,7 +346,9 @@ impl<'a> FileEnvCache<'a> {
         let method = declaration.symbol;
         let span = method.declaration()?;
         let end = method.body().map_or(span.end, |body| body.start);
-        let text = ws.source_slice(declaration.file, span.start..end)?;
+        let text = self
+            .source_scratch
+            .slice(ws, declaration.file, span.start..end)?;
         let parsed = crate::syntax::parse_signature(&text);
         if !parsed.diagnostics.is_empty() || !parsed.type_parameters.is_empty() {
             return None;
@@ -253,7 +426,7 @@ impl<'a> FileEnvCache<'a> {
         let Some(stub) = ws.files.get(file) else {
             return [0, 0];
         };
-        let spans = Self::collect_import_spans(ws, file, stub);
+        let spans = self.collect_import_spans(ws, file, stub);
         let span = spans.get(index).copied().unwrap_or([0, 0]);
         let extra_bytes = spans.len().saturating_mul(std::mem::size_of::<[u32; 2]>());
         if self.bytes.saturating_add(extra_bytes) <= MAX_ENV_CACHE_BYTES {
@@ -264,6 +437,7 @@ impl<'a> FileEnvCache<'a> {
     }
 
     fn collect_import_spans(
+        &mut self,
         ws: &'a Workspace,
         file: &'a Path,
         stub: &'a crate::index::IndexedFile,
@@ -292,7 +466,7 @@ impl<'a> FileEnvCache<'a> {
         let limit = first_decl
             .filter(|&end| end <= MAX_IMPORT_HEADER_BYTES)
             .unwrap_or(MAX_IMPORT_HEADER_BYTES);
-        let Some(prefix) = ws.source_prefix(file, limit) else {
+        let Some(prefix) = self.source_scratch.prefix(ws, file, limit) else {
             return Vec::new();
         };
         Self::scan_import_spans(&prefix, expected)
@@ -491,5 +665,136 @@ impl<'a> FileEnvCache<'a> {
             self.record_insert(name.len());
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SCRATCH_BYTES, MAX_SCRATCH_FILE_BYTES, MAX_SCRATCH_FILES, SourceScratch};
+    use crate::index::index_source;
+    use crate::workspace::Workspace;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "goquery_scratch_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn source_scratch_caches_closed_files_respects_open_and_evicts_lru() {
+        let dir = unique_temp_dir("lru");
+        let mut ws = Workspace::default();
+        let mut paths = Vec::new();
+        for i in 0..(MAX_SCRATCH_FILES + 2) {
+            let path = dir.join(format!("f{i}.go"));
+            let content = format!("package p\n// file {i}\nfunc F{i}() int {{ return {i} }}\n");
+            fs::write(&path, &content).unwrap();
+            ws.files.insert(path.clone(), index_source(&content));
+            paths.push((path, content));
+        }
+        // Oversized closed file (> 64 KiB) must NOT be cached in SourceScratch.
+        let big_path = dir.join("big.go");
+        let big_padding = "a".repeat(MAX_SCRATCH_FILE_BYTES + 1024);
+        let big_content = format!("package p\n// {big_padding}\nfunc Big() {{}}\n");
+        fs::write(&big_path, &big_content).unwrap();
+        ws.files
+            .insert(big_path.clone(), index_source(&big_content));
+
+        // Open file must slice directly from open buffer without entering scratch.
+        let open_path = dir.join("open.go");
+        let disk_text = "package p\nfunc Disk() {}\n";
+        let open_text = "package p\nfunc Open() {}\n";
+        fs::write(&open_path, disk_text).unwrap();
+        ws.apply(crate::workspace::WorkspaceEvent::SetBuffer {
+            file: open_path.clone(),
+            source: open_text.to_owned(),
+            dirty: true,
+        })
+        .unwrap();
+
+        let mut scratch = SourceScratch::default();
+
+        // 1. Open buffer takes priority and is not cached in SourceScratch.
+        assert_eq!(
+            scratch.slice(&ws, &open_path, 10..21).as_deref(),
+            Some("func Open()")
+        );
+        assert_eq!(scratch.entries.len(), 0);
+
+        // 2. Closed file <= 64 KiB is cached; subsequent slices hit memory even after file removal.
+        let (ref p0, ref c0) = paths[0];
+        let fn_start = c0.find("func F0").unwrap();
+        assert_eq!(
+            scratch.slice(&ws, p0, fn_start..fn_start + 7).as_deref(),
+            Some("func F0")
+        );
+        assert_eq!(scratch.entries.len(), 1);
+        assert_eq!(scratch.bytes, c0.len());
+        fs::remove_file(p0).unwrap();
+        assert_eq!(scratch.slice(&ws, p0, 0..9).as_deref(), Some("package p"));
+        assert_eq!(scratch.prefix(&ws, p0, 9).as_deref(), Some("package p"));
+
+        // 3. Oversized file (> 64 KiB) still slices accurately via fallback without entering cache.
+        let big_fn = big_content.find("func Big").unwrap();
+        assert_eq!(
+            scratch.slice(&ws, &big_path, big_fn..big_fn + 8).as_deref(),
+            Some("func Big")
+        );
+        assert_eq!(scratch.entries.len(), 1);
+
+        // 4. Fill to MAX_SCRATCH_FILES and verify LRU promotion preserves p0 while evicting p1.
+        for (p, _) in &paths[1..MAX_SCRATCH_FILES] {
+            assert_eq!(scratch.slice(&ws, p, 0..9).as_deref(), Some("package p"));
+        }
+        assert_eq!(scratch.entries.len(), MAX_SCRATCH_FILES);
+        // Touch p0 so p1 becomes the LRU entry.
+        assert_eq!(scratch.slice(&ws, p0, 0..9).as_deref(), Some("package p"));
+        assert_eq!(
+            scratch
+                .slice(&ws, &paths[MAX_SCRATCH_FILES].0, 0..9)
+                .as_deref(),
+            Some("package p")
+        );
+        assert_eq!(scratch.entries.len(), MAX_SCRATCH_FILES);
+        assert!(scratch.entries.iter().any(|e| e.file == p0.as_path()));
+        assert!(
+            !scratch
+                .entries
+                .iter()
+                .any(|e| e.file == paths[1].0.as_path())
+        );
+        assert!(scratch.bytes <= MAX_SCRATCH_BYTES);
+
+        // 5. Byte budget eviction: 5 files of 60 KiB each cannot all coexist under 256 KiB.
+        let mut byte_scratch = SourceScratch::default();
+        let mut big_ok_paths = Vec::new();
+        let pad60 = "x".repeat(60 * 1024);
+        for i in 0..5 {
+            let path = dir.join(format!("s60_{i}.go"));
+            let content = format!("package p\n// {pad60}\n");
+            fs::write(&path, &content).unwrap();
+            ws.files.insert(path.clone(), index_source(&content));
+            big_ok_paths.push(path);
+        }
+        for path in &big_ok_paths {
+            assert_eq!(
+                byte_scratch.slice(&ws, path, 0..9).as_deref(),
+                Some("package p")
+            );
+            assert!(byte_scratch.bytes <= MAX_SCRATCH_BYTES);
+            assert!(byte_scratch.entries.len() <= 4);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

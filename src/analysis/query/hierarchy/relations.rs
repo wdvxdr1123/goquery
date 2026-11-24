@@ -149,11 +149,41 @@ impl<'a> Search<'a> {
         if let Some(shape) = self.shapes.get(&key) {
             return *shape;
         }
-        let shape = receiver_shape(self.workspace, member);
+        let shape = self.receiver_shape(member);
         if self.shapes.len() < 4096 {
             self.shapes.insert(key, shape);
         }
         shape
+    }
+
+    fn method_shape(&mut self, file: &Path, method: &Symbol) -> Option<MethodShape> {
+        if let Some((parameters, results, variadic)) = method.signature_arity() {
+            return Some(MethodShape {
+                parameters,
+                results,
+                variadic,
+            });
+        }
+        let declaration = method.declaration()?;
+        let end = method.body().map_or(declaration.end, |body| body.start);
+        let header = self.member_ids.source_slice(file, declaration.start..end)?;
+        shape(&crate::syntax::parse_signature(&header))
+    }
+
+    fn receiver_shape(&mut self, member: NamedObject<'a>) -> Option<MethodShape> {
+        if let Some((file, method)) = member.method_source(self.workspace) {
+            self.method_shape(file.as_path(), method)
+        } else {
+            let declaration = member.member(self.workspace)?;
+            let annotation = self.member_ids.member_annotation(declaration)?;
+            // Interface method annotations are written without the `func` keyword.
+            let header = if declaration.kind == MemberKind::Method {
+                format!("func {annotation}")
+            } else {
+                annotation
+            };
+            shape(&crate::syntax::parse_literal_signature(&header))
+        }
     }
 
     fn interface_member(
@@ -890,14 +920,10 @@ impl<'a, View> Context<'a, View> {
                                     rejected = true;
                                     break;
                                 }
-                                let target_shape =
-                                    *target_shapes.entry(name).or_insert_with(|| {
-                                        receiver_shape(self.workspace, *target_member)
-                                    });
-                                match (
-                                    method_shape(self.workspace, method_file, method),
-                                    target_shape,
-                                ) {
+                                let target_shape = *target_shapes
+                                    .entry(name)
+                                    .or_insert_with(|| search.receiver_shape(*target_member));
+                                match (search.method_shape(method_file, method), target_shape) {
                                     (Some(candidate_shape), Some(target_shape)) => {
                                         if candidate_shape.parameters != target_shape.parameters
                                             || candidate_shape.results != target_shape.results
@@ -1133,30 +1159,6 @@ fn isolated_constructor(symbol: &Symbol) -> bool {
                 | TypeConstructor::Func
                 | TypeConstructor::Pointer
         )
-}
-
-fn method_shape(workspace: &Workspace, file: &Path, method: &Symbol) -> Option<MethodShape> {
-    let declaration = method.declaration()?;
-    let end = method.body().map_or(declaration.end, |body| body.start);
-    let header = workspace.source_slice(file, declaration.start..end)?;
-    shape(&crate::syntax::parse_signature(&header))
-}
-
-fn receiver_shape(workspace: &Workspace, member: NamedObject<'_>) -> Option<MethodShape> {
-    if let Some((file, method)) = member.method_source(workspace) {
-        method_shape(workspace, file.as_path(), method)
-    } else {
-        let declaration = member.member(workspace)?;
-        let data = declaration.data(workspace)?;
-        let annotation = data.annotation.as_deref()?;
-        // Interface method annotations are written without the `func` keyword.
-        let header = if declaration.kind == MemberKind::Method {
-            format!("func {annotation}")
-        } else {
-            annotation.to_owned()
-        };
-        shape(&crate::syntax::parse_literal_signature(&header))
-    }
 }
 
 fn shape(parsed: &crate::syntax::Signature) -> Option<MethodShape> {

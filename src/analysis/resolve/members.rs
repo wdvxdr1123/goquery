@@ -91,6 +91,7 @@ pub(crate) struct MemberIds<'a> {
     headers: HashMap<DeclId<'a>, Vec<(&'a str, MemberDeclId<'a>)>>,
     bytes: usize,
     identities: usize,
+    source_scratch: super::env_cache::SourceScratch<'a>,
 }
 
 impl<'a> MemberIds<'a> {
@@ -100,7 +101,31 @@ impl<'a> MemberIds<'a> {
             headers: HashMap::new(),
             bytes: 0,
             identities: 0,
+            source_scratch: super::env_cache::SourceScratch::default(),
         }
+    }
+
+    pub(crate) fn source_slice(
+        &mut self,
+        file: &Path,
+        span: std::ops::Range<usize>,
+    ) -> Option<String> {
+        self.source_scratch.slice(self.workspace, file, span)
+    }
+
+    pub(crate) fn member_annotation(&mut self, member: MemberDescription<'a>) -> Option<String> {
+        if let Some(decl) = member.owner.declaration() {
+            let span = member.owner.end..decl.end;
+            if let Some(slice) = self.source_scratch.slice(self.workspace, member.file, span) {
+                let entries = crate::syntax::aggregate_members(&slice);
+                let entry = member.entry(&slice, &entries)?;
+                let _ = member.selection(&slice, entry)?;
+                return (entry.annotation.len() <= MAX_BYTES)
+                    .then(|| slice.get(entry.annotation.clone()).map(str::to_owned))
+                    .flatten();
+            }
+        }
+        member.data(self.workspace)?.annotation
     }
 
     pub(crate) fn get(&mut self, member: MemberDescription<'a>) -> Option<MemberDeclId<'a>> {
@@ -121,7 +146,9 @@ impl<'a> MemberIds<'a> {
                 return None;
             }
             self.bytes += span.len();
-            let source = self.workspace.source_slice(member.file, span)?;
+            let source = self
+                .source_scratch
+                .slice(self.workspace, member.file, span)?;
             let entries = crate::syntax::aggregate_members(&source);
             let mut members = Vec::new();
             for name in &info.members {

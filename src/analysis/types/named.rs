@@ -23,7 +23,7 @@ pub(super) fn parse_type_parameters_of(
 }
 
 impl<'a> TypeArena<'a> {
-    pub(super) fn type_parameter_source(&self, declaration: DeclId<'_>) -> Option<String> {
+    pub(super) fn type_parameter_source(&mut self, declaration: DeclId<'_>) -> Option<String> {
         if !declaration.symbol.generic {
             return Some(String::new());
         }
@@ -41,7 +41,7 @@ impl<'a> TypeArena<'a> {
             .declaration()?
             .end
             .min(start.checked_add(length)?);
-        self.workspace.source_slice(declaration.file, start..end)
+        self.source_slice(declaration.file, start..end)
     }
 
     /// Load a package declaration's type parameters ONCE into `DeclArena` (and
@@ -264,7 +264,7 @@ impl<'a> TypeArena<'a> {
         let (file, symbol) = (decl.file, decl.symbol);
         let end = symbol.declaration()?.end;
         let (body, body_offset) = if end - symbol.end <= super::MAX_BYTES {
-            let source = self.workspace.source_slice(file, symbol.end..end)?;
+            let source = self.source_slice(file, symbol.end..end)?;
             let body = super::declaration_body(&source)?;
             let offset = symbol.end + source.len() - body.len();
             (body.to_owned(), offset)
@@ -272,7 +272,7 @@ impl<'a> TypeArena<'a> {
             let offset = symbol
                 .end
                 .checked_add(symbol.type_info.as_ref()?.target.as_ref()?.body_start as usize)?;
-            (self.workspace.source_slice(file, offset..end)?, offset)
+            (self.source_slice(file, offset..end)?, offset)
         };
         let prev_state = self.origin_data(origin_id)?.state;
         self.origin_data_mut(origin_id)?.state = NamedState::Loading;

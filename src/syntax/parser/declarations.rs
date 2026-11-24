@@ -1,6 +1,6 @@
 //! Declaration-only recursive descent with bounded token lookahead.
 use crate::syntax::ast::declarations::{
-    Import, ImportName, Stub, Symbol, SymbolKind, TypeConstructor,
+    Import, ImportName, SignatureArity, Stub, Symbol, SymbolKind, TypeConstructor,
 };
 use crate::syntax::lexer::Lexer;
 use crate::syntax::literal;
@@ -145,6 +145,14 @@ impl Parser<'_> {
                 _ => type_body = matches!(self.spelling(&token), "struct" | "interface"),
             }
         }
+        let header_end = body.as_ref().map_or(end, |span| span.start);
+        let signature_arity = receiver_list
+            .then(|| {
+                self.source
+                    .get(keyword.span.start..header_end)
+                    .and_then(method_signature_arity)
+            })
+            .flatten();
         // The receiver list presence, not a parsed receiver name, makes a method.
         let kind = if receiver_list {
             SymbolKind::Method
@@ -158,6 +166,7 @@ impl Parser<'_> {
             alias: false,
             leaf: false,
             constructor: TypeConstructor::Unknown,
+            signature_arity,
             selection: name.span,
             range: keyword.span.start..end,
             receiver: receiver.map(String::into_boxed_str),
@@ -242,6 +251,7 @@ impl Parser<'_> {
                     alias: facts.alias,
                     leaf: facts.leaf,
                     constructor: facts.constructor,
+                    signature_arity: None,
                     type_info: if kind == SymbolKind::Type {
                         super::aggregate::type_info(
                             &self.source[name.span.end..end],
@@ -293,6 +303,23 @@ impl Parser<'_> {
         }
         self.source.len()
     }
+}
+
+const MAX_METHOD_ARITY_HEADER_BYTES: usize = 4096;
+
+fn method_signature_arity(header: &str) -> Option<SignatureArity> {
+    if header.len() > MAX_METHOD_ARITY_HEADER_BYTES {
+        return None;
+    }
+    let parsed = super::signature::parse_signature(header);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    Some(SignatureArity {
+        params: u8::try_from(parsed.parameters.len()).ok()?,
+        results: u8::try_from(parsed.results.len()).ok()?,
+        variadic: parsed.parameters.last().is_some_and(|p| p.variadic),
+    })
 }
 
 struct DeclarationFacts {

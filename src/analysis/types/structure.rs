@@ -184,9 +184,8 @@ impl<'a> TypeArena<'a> {
                     return Some(());
                 }
             }
-            let source = self
-                .workspace
-                .source_slice(file, symbol.end..symbol.declaration()?.end)?;
+            let end = symbol.declaration()?.end;
+            let source = self.source_slice(file, symbol.end..end)?;
             let body = declaration_body(&source)?;
             let head = Lexer::new(body)
                 .find(|token| token.kind != TokenKind::LParen)?

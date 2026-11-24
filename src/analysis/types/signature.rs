@@ -19,9 +19,7 @@ impl<'a> TypeArena<'a> {
             .symbol
             .body()
             .map_or(span.end, |body| body.start);
-        let header = self
-            .workspace
-            .source_slice(declaration.file, span.start..end)?;
+        let header = self.source_slice(declaration.file, span.start..end)?;
         let signature = crate::syntax::parse_signature(&header);
         if !signature.diagnostics.is_empty()
             || !signature.receiver.is_empty()

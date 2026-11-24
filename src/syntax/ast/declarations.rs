@@ -137,6 +137,16 @@ pub enum TypeConstructor {
     Slice,
 }
 
+/// Compact parameter/result arity for a function or method declaration.
+/// Stored as `Option<SignatureArity>` (3 bytes via `bool` niche, align 1),
+/// fitting inside existing trailing padding of `Symbol<(), [u32; 2]>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::syntax) struct SignatureArity {
+    pub(in crate::syntax) params: u8,
+    pub(in crate::syntax) results: u8,
+    pub(in crate::syntax) variadic: bool,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Symbol<Span = Range<usize>, Body = Option<Range<usize>>> {
@@ -147,6 +157,7 @@ pub struct Symbol<Span = Range<usize>, Body = Option<Range<usize>>> {
     pub alias: bool,
     pub leaf: bool,
     pub constructor: TypeConstructor,
+    pub(in crate::syntax) signature_arity: Option<SignatureArity>,
     pub selection: Span,
     pub range: Span,
     pub receiver: Option<Box<str>>,
@@ -155,7 +166,26 @@ pub struct Symbol<Span = Range<usize>, Body = Option<Range<usize>>> {
     pub type_info: Option<Box<TypeInfo>>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<SignatureArity>() == 3);
+    assert!(std::mem::size_of::<Option<SignatureArity>>() == 3);
+    assert!(std::mem::size_of::<Symbol<(), [u32; 2]>>() <= 56);
+};
+
 impl<Span, Body> Symbol<Span, Body> {
+    /// Returns `(parameters, results, variadic)` for a syntactically valid
+    /// method declaration whose header fits the stub budget and counts fit in
+    /// `u8`, or `None` for non-methods, malformed signatures, or overflow.
+    pub fn signature_arity(&self) -> Option<(usize, usize, bool)> {
+        let arity = self.signature_arity?;
+        Some((
+            usize::from(arity.params),
+            usize::from(arity.results),
+            arity.variadic,
+        ))
+    }
+
     /// Indexed declarations keep positions separately and can elide these
     /// syntax spans without duplicating the shared declaration metadata.
     pub(crate) fn map_spans<Mapped, MappedBody>(
@@ -170,6 +200,7 @@ impl<Span, Body> Symbol<Span, Body> {
             alias: self.alias,
             leaf: self.leaf,
             constructor: self.constructor,
+            signature_arity: self.signature_arity,
             selection: map(self.selection),
             range: map(self.range),
             receiver: self.receiver,

@@ -381,6 +381,10 @@ impl<'a> TypeStore<'a> {
         self.workspace
     }
 
+    pub(crate) fn source_slice(&mut self, file: &Path, span: Range<usize>) -> Option<String> {
+        self.env_cache.source_slice(self.workspace, file, span)
+    }
+
     pub(crate) fn reset_steps(&mut self) {
         self.steps.reset();
     }
