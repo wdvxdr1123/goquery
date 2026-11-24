@@ -43,6 +43,67 @@ type BuiltFunctionParts<'a> = (
     Option<(usize, syntax::Signature)>,
 );
 
+#[derive(Clone, Copy)]
+pub(super) enum RegionItem<'a> {
+    Function(&'a IndexedSymbol),
+    ConstGroup([u32; 2]),
+    ValueSpec(&'a IndexedSymbol),
+    TypeDecl(&'a IndexedSymbol),
+}
+
+pub(super) fn collect_file_region_items<'a>(
+    stub: &'a crate::index::IndexedFile,
+    include: &mut impl FnMut([u32; 2]) -> bool,
+) -> Vec<([u32; 2], RegionItem<'a>)> {
+    let mut items: Vec<([u32; 2], RegionItem<'a>)> = Vec::new();
+    for &group in &stub.constant_groups {
+        items.push((group, RegionItem::ConstGroup(group)));
+    }
+    let mut seen_value_specs: Vec<[u32; 2]> = Vec::new();
+    let mut seen_type_specs: Vec<[u32; 2]> = Vec::new();
+    for sym in &stub.symbols {
+        let Some(decl) = sym.declaration() else {
+            continue;
+        };
+        let span = [decl.start as u32, decl.end as u32];
+        if sym.is_function() || sym.is_method() {
+            items.push((span, RegionItem::Function(sym)));
+        } else if sym.is_var() || sym.is_const() {
+            if stub
+                .constant_groups
+                .iter()
+                .any(|&[gs, ge]| gs <= span[0] && span[1] <= ge)
+            {
+                continue;
+            }
+            if seen_value_specs.contains(&span) {
+                continue;
+            }
+            seen_value_specs.push(span);
+            items.push((span, RegionItem::ValueSpec(sym)));
+        } else if sym.is_type() {
+            if seen_type_specs.contains(&span) {
+                continue;
+            }
+            seen_type_specs.push(span);
+            items.push((span, RegionItem::TypeDecl(sym)));
+        }
+    }
+
+    items.retain(|(span, _)| include(*span));
+    items.sort_by_key(|(span, _)| (span[0], span[1]));
+
+    let mut prev_end = 0u32;
+    items.retain(|(span, _)| {
+        if span[1] <= prev_end {
+            return false;
+        }
+        prev_end = span[1];
+        true
+    });
+    items
+}
+
 pub(super) struct CachedRegion<'a> {
     pub(super) file: &'a Path,
     pub(super) span: [u32; 2],
@@ -241,68 +302,20 @@ impl<'a> Semantics<'a> {
             Option<(usize, &syntax::Signature)>,
         ),
     ) -> Result<(), (i32, String)> {
-        enum RegionItem<'a> {
-            Function(&'a IndexedSymbol),
-            ConstGroup([u32; 2]),
-            ValueSpec(&'a IndexedSymbol),
-            TypeDecl(&'a IndexedSymbol),
-        }
-
         self.check_cancelled()?;
         self.cached = None;
         let Some(stub) = self.workspace.files.get(file) else {
             return Ok(());
         };
 
-        let mut items: Vec<([u32; 2], RegionItem<'a>)> = Vec::new();
-        for &group in &stub.constant_groups {
-            items.push((group, RegionItem::ConstGroup(group)));
-        }
-        let mut seen_value_specs: Vec<[u32; 2]> = Vec::new();
-        let mut seen_type_specs: Vec<[u32; 2]> = Vec::new();
-        for sym in &stub.symbols {
-            let Some(decl) = sym.declaration() else {
-                continue;
-            };
-            let span = [decl.start as u32, decl.end as u32];
-            if sym.is_function() || sym.is_method() {
-                items.push((span, RegionItem::Function(sym)));
-            } else if sym.is_var() || sym.is_const() {
-                if stub
-                    .constant_groups
-                    .iter()
-                    .any(|&[gs, ge]| gs <= span[0] && span[1] <= ge)
-                {
-                    continue;
-                }
-                if seen_value_specs.contains(&span) {
-                    continue;
-                }
-                seen_value_specs.push(span);
-                items.push((span, RegionItem::ValueSpec(sym)));
-            } else if sym.is_type() {
-                if seen_type_specs.contains(&span) {
-                    continue;
-                }
-                seen_type_specs.push(span);
-                items.push((span, RegionItem::TypeDecl(sym)));
-            }
-        }
+        let items = collect_file_region_items(stub, include);
 
-        items.retain(|(span, _)| include(*span));
-        items.sort_by_key(|(span, _)| (span[0], span[1]));
-
-        let mut prev_end = 0u32;
-        for (span, item) in items {
+        for (_, item) in items {
             if let Err(err) = self.check_cancelled() {
                 self.parsed_body = None;
                 self.prepare_for_new_region();
                 return Err(err);
             }
-            if span[1] <= prev_end {
-                continue;
-            }
-            prev_end = span[1];
             match item {
                 RegionItem::Function(sym) => {
                     if let Some((region, body, sig)) =
@@ -345,6 +358,79 @@ impl<'a> Semantics<'a> {
         self.check_cancelled()
     }
 
+    pub(super) fn append_region_item_diagnostics(
+        &mut self,
+        file: &'a Path,
+        source: &str,
+        stub: &'a crate::index::IndexedFile,
+        item: RegionItem<'a>,
+        rows: &mut Vec<crate::analysis::engine::check::diagnostics::Diagnostic>,
+    ) {
+        use crate::analysis::engine::check::diagnostics::MAX_DIAGNOSTICS;
+        let region = match item {
+            RegionItem::Function(sym) => self
+                .compute_function_region_parts(file, source, sym, None, RecordMask::DIAGNOSTICS)
+                .map(|(region, _, _)| region),
+            RegionItem::ConstGroup(group) => self.compute_constant_group_region(
+                file,
+                source,
+                stub,
+                group,
+                None,
+                RecordMask::DIAGNOSTICS,
+            ),
+            RegionItem::ValueSpec(sym) => self.compute_value_spec_region(
+                file,
+                source,
+                stub,
+                sym,
+                None,
+                RecordMask::DIAGNOSTICS,
+            ),
+            RegionItem::TypeDecl(sym) => {
+                self.compute_type_decl_region(file, source, sym, None, RecordMask::DIAGNOSTICS)
+            }
+        };
+        if let Some(region) = region {
+            let remaining = MAX_DIAGNOSTICS.saturating_sub(rows.len());
+            rows.extend(region.diagnostics.iter().take(remaining).cloned());
+        }
+        self.parsed_body = None;
+    }
+
+    pub(super) fn check_function_region_with_body(
+        &mut self,
+        file: &'a Path,
+        source: &str,
+        sym: &'a IndexedSymbol,
+        body_start: usize,
+        body_tree: &syntax::BlockTree,
+        mask: RecordMask,
+    ) -> Option<RegionInfo<'a>> {
+        let decl = sym.declaration()?;
+        if body_start
+            .checked_sub(decl.start)
+            .is_none_or(|len| len > MAX_BYTES)
+        {
+            return None;
+        }
+        let header_slice = source.get(decl.start..body_start)?;
+        let sig = syntax::parse_signature(header_slice);
+        self.prepare_for_new_region();
+        Some(self.check_function_body_region(
+            file,
+            source,
+            sym,
+            header_slice,
+            &decl,
+            &sig,
+            body_start,
+            body_tree,
+            None,
+            mask,
+        ))
+    }
+
     pub(super) fn build_function_region_with_mask(
         &mut self,
         file: &'a Path,
@@ -369,6 +455,55 @@ impl<'a> Semantics<'a> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_function_body_region(
+        &mut self,
+        file: &'a Path,
+        source: &str,
+        sym: &'a IndexedSymbol,
+        header_slice: &str,
+        decl: &std::ops::Range<usize>,
+        sig: &syntax::Signature,
+        body_start: usize,
+        body_tree: &syntax::BlockTree,
+        cursor_offset: Option<usize>,
+        mask: RecordMask,
+    ) -> RegionInfo<'a> {
+        let owner = DeclId { file, symbol: sym };
+        let span = [decl.start as u32, decl.end as u32];
+        let scopes = ScopeTree::from_function(
+            source,
+            decl.start,
+            Some(sig),
+            body_start,
+            body_tree,
+            cursor_offset,
+        );
+        let mut region = RegionInfo::with_mask(Some(owner), span, scopes, mask);
+        region.push_def([sym.start as u32, sym.end as u32], decl_object(owner));
+        {
+            let mut checker = RegionChecker::new(
+                &mut self.arena,
+                &mut self.decls,
+                file,
+                source,
+                body_start,
+                body_tree,
+                &mut region,
+                None,
+                cursor_offset,
+            );
+            checker.set_type_param_owner(owner);
+            checker.populate_signature(header_slice, decl.start, sig);
+            checker.check_body();
+        }
+        if mask.contains(RecordMask::DIAGNOSTICS) {
+            region.finish_local_diagnostics(source);
+        }
+        region.finalize();
+        region
+    }
+
     fn compute_function_region_parts(
         &mut self,
         file: &'a Path,
@@ -390,46 +525,28 @@ impl<'a> Semantics<'a> {
         let sig = syntax::parse_signature(header_slice);
         self.prepare_for_new_region();
 
-        let owner = DeclId { file, symbol: sym };
-        let span = [decl.start as u32, decl.end as u32];
         if let Some(body_range) = body_range {
             let body_tree = self.shared_body(file, source, body_range.clone())?;
-            let scopes = ScopeTree::from_function(
+            let region = self.check_function_body_region(
+                file,
                 source,
-                decl.start,
-                Some(&sig),
+                sym,
+                header_slice,
+                &decl,
+                &sig,
                 body_range.start,
                 &body_tree,
                 cursor_offset,
+                mask,
             );
-            let mut region = RegionInfo::with_mask(Some(owner), span, scopes, mask);
-            region.push_def([sym.start as u32, sym.end as u32], decl_object(owner));
-            {
-                let mut checker = RegionChecker::new(
-                    &mut self.arena,
-                    &mut self.decls,
-                    file,
-                    source,
-                    body_range.start,
-                    &body_tree,
-                    &mut region,
-                    None,
-                    cursor_offset,
-                );
-                checker.set_type_param_owner(owner);
-                checker.populate_signature(header_slice, decl.start, &sig);
-                checker.check_body();
-            }
-            if mask.contains(RecordMask::DIAGNOSTICS) {
-                region.finish_local_diagnostics(source);
-            }
-            region.finalize();
             Some((
                 region,
                 Some((body_range.start, body_tree)),
                 Some((decl.start, sig)),
             ))
         } else {
+            let owner = DeclId { file, symbol: sym };
+            let span = [decl.start as u32, decl.end as u32];
             let empty_tree = syntax::parse_block("{}");
             let scopes = ScopeTree::from_function(
                 source,

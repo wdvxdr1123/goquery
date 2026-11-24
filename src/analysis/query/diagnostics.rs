@@ -49,30 +49,51 @@ impl ImportSpec {
 /// has no metadata for it.
 pub(crate) fn diagnostics(context: &mut Context<'_>) -> Result<Vec<Diagnostic>, (i32, String)> {
     context.check_cancelled()?;
-    let workspace = context.workspace();
-    let file = context.file();
-    if !workspace.files.contains_key(file) {
+    if !context.workspace().files.contains_key(context.file()) {
         return Ok(Vec::new());
     }
-    let mut rows = {
-        let source = context.source();
-        match validate_imports(source) {
-            Ok(specs) => unused_imports_of(workspace, source, &specs)
-                .into_iter()
-                .map(|import| Diagnostic {
-                    span: import.span,
-                    kind: Kind::Compiler(Code::UnusedImport),
-                    message: import.message,
-                    unnecessary: true,
-                    related: Vec::new(),
-                })
-                .collect(),
-            Err(error) => return Ok(vec![error]),
-        }
-    };
-    context.check_cancelled()?;
     let (doc, sema) = context.split();
-    sema.file_diagnostics(doc.file(), doc.source(), &mut rows)?;
+    let source = doc.source();
+    let mut specs = Vec::new();
+    let mut complete = true;
+    let region_rows = match sema.file_diagnostics_streaming(
+        doc.file(),
+        source,
+        |alias, path, declaration_start, group_start, previous_end| {
+            record_import_spec(
+                source,
+                &mut specs,
+                &mut complete,
+                alias,
+                path,
+                declaration_start,
+                group_start,
+                previous_end,
+            );
+        },
+    )? {
+        Ok(rows) => rows,
+        Err(error) => return Ok(vec![syntax_diagnostic(source, error)]),
+    };
+    let mut rows: Vec<Diagnostic> = if complete {
+        unused_imports_of(doc.workspace(), source, &specs)
+            .into_iter()
+            .map(|import| Diagnostic {
+                span: import.span,
+                kind: Kind::Compiler(Code::UnusedImport),
+                message: import.message,
+                unnecessary: true,
+                related: Vec::new(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if rows.len() < MAX_DIAGNOSTICS {
+        sema.file_declaration_diagnostics(doc.file(), source, &mut rows);
+    }
+    let remaining = MAX_DIAGNOSTICS.saturating_sub(rows.len());
+    rows.extend(region_rows.into_iter().take(remaining));
     rows.truncate(MAX_DIAGNOSTICS);
     Ok(rows)
 }
@@ -90,41 +111,68 @@ pub(crate) fn unused_imports(context: &Context<'_>) -> Vec<UnusedImport> {
 }
 
 fn validate_imports(source: &str) -> Result<Vec<ImportSpec>, Diagnostic> {
-    const MAX_IMPORT_SPECS: usize = 4096;
     let mut specs = Vec::new();
     let mut complete = true;
     let errors = syntax::validate_file_with_imports(
         source,
         |spec, declaration_start, group_start, previous_end| {
-            if !complete || specs.len() == MAX_IMPORT_SPECS {
-                complete = false;
-                return;
-            }
-            let Some(path) = syntax::decode_import_path(&source[spec.path.clone()]) else {
-                complete = false;
-                return;
-            };
-            specs.push(ImportSpec {
-                path,
-                alias: spec.alias,
-                span: spec.path,
+            record_import_spec(
+                source,
+                &mut specs,
+                &mut complete,
+                spec.alias,
+                spec.path,
                 declaration_start,
                 group_start,
                 previous_end,
-            });
+            );
         },
     );
     // gopls publishes the first position-sorted parser error in each file.
     if let Some(error) = errors.into_iter().min_by_key(|error| error.span.start) {
-        return Err(Diagnostic {
-            span: error.span.start..error.span.start,
-            kind: Kind::Syntax,
-            message: error.display_message(source),
-            unnecessary: false,
-            related: Vec::new(),
-        });
+        return Err(syntax_diagnostic(source, error));
     }
     Ok(if complete { specs } else { Vec::new() })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_import_spec(
+    source: &str,
+    specs: &mut Vec<ImportSpec>,
+    complete: &mut bool,
+    alias: Option<Range<usize>>,
+    path_span: Range<usize>,
+    declaration_start: usize,
+    group_start: Option<usize>,
+    previous_end: Option<usize>,
+) {
+    const MAX_IMPORT_SPECS: usize = 4096;
+    if !*complete || specs.len() == MAX_IMPORT_SPECS {
+        *complete = false;
+        return;
+    }
+    let Some(path) = syntax::decode_import_path(&source[path_span.clone()]) else {
+        *complete = false;
+        return;
+    };
+    specs.push(ImportSpec {
+        path,
+        alias,
+        span: path_span,
+        declaration_start,
+        group_start,
+        previous_end,
+    });
+}
+
+fn syntax_diagnostic(source: &str, error: syntax::Diagnostic) -> Diagnostic {
+    Diagnostic {
+        span: error.span.start..error.span.start,
+        kind: Kind::Syntax,
+        message: error.display_message(source),
+        unnecessary: false,
+        related: Vec::new(),
+    }
 }
 
 fn unused_imports_of(
@@ -241,4 +289,125 @@ fn next_line_start(source: &str, offset: usize) -> Option<usize> {
     source
         .get(offset..)
         .and_then(|rest| rest.find('\n').map(|newline| offset + newline + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{self, Workspace};
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempMod {
+        root: PathBuf,
+    }
+
+    impl TempMod {
+        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "goquery_diag_singlepass_{name}_{}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            for (rel, content) in files {
+                let path = root.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&path, content).unwrap();
+            }
+            Self { root }
+        }
+
+        fn workspace(&self) -> Workspace {
+            let mut ws = Workspace::default();
+            ws.initialize(&json!({
+                "rootUri": workspace::uri(&self.root),
+                "initializationOptions": {
+                    "goroot": "",
+                    "fileWatch": false,
+                }
+            }))
+            .unwrap();
+            ws
+        }
+    }
+
+    impl Drop for TempMod {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn later_syntax_error_suppresses_all_earlier_compiler_diagnostics() {
+        let dir = TempMod::new(
+            "suppress",
+            &[
+                ("go.mod", "module example.com/m\n\ngo 1.24\n"),
+                ("dep/dep.go", "package dep\n\nfunc Helper() {}\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"example.com/m/dep\"\n\nfunc f1() {\n\tunused1 := 1\n}\n\nfunc f2() {\n\tunused2 := 2\n}\n\nfunc broken() {\n\t_ = func() { x := }\n}\n",
+                ),
+            ],
+        );
+        let mut ws = dir.workspace();
+        let main_path = ws
+            .files
+            .keys()
+            .find(|p| p.ends_with("main.go"))
+            .unwrap()
+            .clone();
+        let mut ctx = Context::new(&mut ws, &main_path).unwrap();
+        let rows = diagnostics(&mut ctx).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0].kind, Kind::Syntax));
+    }
+
+    #[test]
+    fn single_pass_reports_imports_decls_and_regions_in_order() {
+        let dir = TempMod::new(
+            "order",
+            &[
+                ("go.mod", "module example.com/m\n\ngo 1.24\n"),
+                ("dep/dep.go", "package dep\n\nfunc Helper() {}\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"example.com/m/dep\"\n\nconst (\n\ta = 1\n)\n\nfunc f1() {\n\tunused1 := 1\n\t_ = func() {\n\t\tunusedClosure := 2\n\t}\n}\n\nfunc proto()\n\nfunc f2() {\n\tunused2 := 3\n}\n\nvar trailing = missingName\n",
+                ),
+            ],
+        );
+        let mut ws = dir.workspace();
+        let main_path = ws
+            .files
+            .keys()
+            .find(|p| p.ends_with("main.go"))
+            .unwrap()
+            .clone();
+        let mut ctx = Context::new(&mut ws, &main_path).unwrap();
+        let rows = diagnostics(&mut ctx).unwrap();
+        let codes: Vec<_> = rows
+            .iter()
+            .map(|d| match d.kind {
+                Kind::Compiler(code) => Some(code),
+                Kind::Syntax => None,
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some(Code::UnusedImport),
+                Some(Code::UnusedVar),
+                Some(Code::UnusedVar),
+                Some(Code::UnusedVar),
+                Some(Code::UndeclaredName),
+            ]
+        );
+    }
 }

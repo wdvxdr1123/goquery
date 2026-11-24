@@ -27,13 +27,81 @@ use crate::analysis::sema::SemanticSession;
 use crate::workspace::Workspace;
 use source::SourceView;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use tower_lsp::lsp_types::{Position, Range as LspRange};
+
+/// Request-local borrowed view over the active document's lazily computed line table.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct DocumentMap<'a> {
+    source: &'a str,
+    lines: &'a [usize],
+}
+
+#[allow(dead_code)]
+impl<'a> DocumentMap<'a> {
+    pub(crate) fn position(&self, offset: usize) -> Position {
+        let line = self.lines.partition_point(|start| *start <= offset) - 1;
+        let character = self.source[self.lines[line]..offset].encode_utf16().count();
+        Position {
+            line: line as u32,
+            character: character as u32,
+        }
+    }
+
+    pub(crate) fn range(&self, start: usize, end: usize) -> LspRange {
+        LspRange {
+            start: self.position(start),
+            end: self.position(end),
+        }
+    }
+
+    pub(crate) fn source_range(&self, span: Range<usize>) -> SourceRange {
+        let start = self.position(span.start);
+        let end = self.position(span.end);
+        SourceRange::coordinates((start.line, start.character), (end.line, end.character))
+    }
+
+    pub(crate) fn offset(&self, position: Position) -> Option<usize> {
+        let start = *self.lines.get(position.line as usize)?;
+        utf16_offset(self.source, start, u64::from(position.character))
+    }
+
+    pub(crate) fn lines(&self) -> &'a [usize] {
+        self.lines
+    }
+}
+
+fn compute_line_starts(source: &str) -> Vec<usize> {
+    let mut lines = vec![0];
+    lines.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
+    lines
+}
+
+fn utf16_offset(source: &str, start: usize, column: u64) -> Option<usize> {
+    let mut utf16 = 0;
+    for (byte, ch) in source.get(start..)?.char_indices() {
+        if utf16 == column {
+            return Some(start + byte);
+        }
+        if ch == '\n' {
+            return None;
+        }
+        utf16 += ch.len_utf16() as u64;
+        if utf16 > column {
+            return None;
+        }
+    }
+    (utf16 == column).then_some(source.len())
+}
 
 pub(crate) struct Document<'a> {
     file: &'a Path,
     source: SourceView<'a>,
+    lines: OnceCell<Vec<usize>>,
 }
 
 /// Read-only copyable snapshot of workspace + admitted document source, split cleanly from [`SemanticSession`].
@@ -42,6 +110,7 @@ pub(in crate::analysis::query) struct DocumentView<'b, 'a> {
     pub(in crate::analysis::query) workspace: &'a Workspace,
     pub(in crate::analysis::query) file: &'a Path,
     pub(in crate::analysis::query) source: &'b str,
+    lines: &'b OnceCell<Vec<usize>>,
     build_view: Option<crate::workspace::BuildView<'a>>,
     cancellation: Option<&'a AtomicBool>,
 }
@@ -57,6 +126,15 @@ impl<'b, 'a> DocumentView<'b, 'a> {
 
     pub(in crate::analysis::query) fn source(&self) -> &'b str {
         self.source
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::analysis::query) fn source_map(&self) -> DocumentMap<'b> {
+        let lines = self.lines.get_or_init(|| compute_line_starts(self.source));
+        DocumentMap {
+            source: self.source,
+            lines,
+        }
     }
 
     pub(in crate::analysis::query) fn check_cancelled(&self) -> Result<(), (i32, String)> {
@@ -205,6 +283,7 @@ impl<'a> Context<'a> {
             view: Document {
                 file,
                 source: SourceView::admitted(workspace, file, closed),
+                lines: OnceCell::new(),
             },
             build_view: Some(workspace.build_view(Some(file))),
             sema: None,
@@ -223,6 +302,7 @@ impl<'a> Context<'a> {
             Some(source) => Document {
                 file,
                 source: SourceView::borrowed(source),
+                lines: OnceCell::new(),
             },
             None => {
                 let source = workspace.source(file).ok_or((
@@ -232,6 +312,7 @@ impl<'a> Context<'a> {
                 Document {
                     file,
                     source: SourceView::admitted(workspace, file, Some(source)),
+                    lines: OnceCell::new(),
                 }
             }
         };
@@ -261,6 +342,7 @@ impl<'a> Context<'a> {
             workspace,
             file: self.view.file,
             source: self.view.source.text(),
+            lines: &self.view.lines,
             build_view,
             cancellation,
         };
@@ -272,6 +354,12 @@ impl<'a> Context<'a> {
     }
     pub(crate) fn source(&self) -> &str {
         self.view.source.text()
+    }
+    #[allow(dead_code)]
+    pub(crate) fn source_map(&self) -> DocumentMap<'_> {
+        let source = self.view.source.text();
+        let lines = self.view.lines.get_or_init(|| compute_line_starts(source));
+        DocumentMap { source, lines }
     }
     pub(crate) fn is_detached(&self) -> bool {
         self.workspace.is_detached(self.view.file)
@@ -312,4 +400,69 @@ pub(crate) fn cursor_function(
                 .then(|| symbol.declaration().map(|span| (span.start, body.clone())))
                 .flatten()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::SourceMap;
+    use crate::workspace;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn lazy_source_map_matches_text_source_map_and_reuses_cache() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "goquery_lazy_sourcemap_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let content = "package main\r\n// 😀 café 日本語\nfunc main() {}\n";
+        std::fs::write(root.join("go.mod"), "module example.com/m\n\ngo 1.24\n").unwrap();
+        let main_file = root.join("main.go");
+        std::fs::write(&main_file, content).unwrap();
+
+        let mut ws = Workspace::default();
+        ws.initialize(&json!({
+            "rootUri": workspace::uri(&root),
+            "initializationOptions": {
+                "goroot": "",
+                "fileWatch": false,
+            }
+        }))
+        .unwrap();
+        let canonical: PathBuf = ws
+            .files
+            .keys()
+            .find(|p| p.ends_with("main.go"))
+            .unwrap()
+            .clone();
+
+        let mut ctx = Context::new(&mut ws, &canonical).unwrap();
+        let expected = SourceMap::new(content);
+        let first_lines_ptr = ctx.source_map().lines().as_ptr();
+        let second_lines_ptr = ctx.source_map().lines().as_ptr();
+        assert_eq!(first_lines_ptr, second_lines_ptr);
+
+        for (offset, _) in ctx.source().char_indices() {
+            let pos = ctx.source_map().position(offset);
+            assert_eq!(pos, expected.position(offset));
+            assert_eq!(ctx.source_map().offset(pos), expected.offset(pos));
+        }
+        let eof = ctx.source().len();
+        assert_eq!(ctx.source_map().position(eof), expected.position(eof));
+        assert_eq!(ctx.source_map().range(0, eof), expected.range(0, eof));
+
+        let (doc, _sema) = ctx.split();
+        let doc_copy = doc;
+        assert_eq!(doc_copy.source_map().lines().as_ptr(), first_lines_ptr);
+        assert!(doc_copy.source_map().source_range(0..eof) == SourceRange::new(&expected, 0..eof));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
