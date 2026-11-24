@@ -4,13 +4,12 @@
 //! (local binding, package declaration, field/method, receiver group or import
 //! name), and declaration doc comments/doc links are renamed with it.
 use super::locations::SourcePosition;
-use super::{Context, ReferenceTarget, SourceRange};
+use super::references::{OccurrenceSearch, is_same_package};
+use super::{Context, ReferenceTarget, SourceLocation, SourceRange};
 use crate::analysis::resolve::MemberDescription;
 use crate::analysis::resolve::{self, NameProbe};
-use crate::analysis::sema::{
-    MemberDeclId, RecordMask, RegionMode, SemanticObject, SymbolOrigin, lexical_name_spans,
-};
-use crate::index::IndexedSymbol as Symbol;
+use crate::analysis::sema::{MemberDeclId, RecordMask, RegionMode, SemanticObject, SymbolOrigin};
+use crate::index::{IndexedFile, IndexedSymbol as Symbol};
 use crate::syntax::{Lexer, MemberKind, TokenKind};
 use crate::text::SourceMap;
 use crate::workspace::Workspace;
@@ -790,16 +789,10 @@ impl<'a> Context<'a> {
                     true,
                     started,
                 )?;
-                for location in locations {
-                    rows.push(RenameEdit {
-                        file: location.file.to_path_buf(),
-                        range: location.range,
-                        text: RenameText::Name,
-                    });
-                }
+                push_location_edits(&mut rows, locations);
                 rows.push(RenameEdit {
                     file: target_file.clone(),
-                    range: lsp_range(symbol.selection),
+                    range: SourceRange::indexed_selection(&symbol.selection),
                     text: RenameText::Name,
                 });
                 self.embedded_type_consequences(target_file.as_path(), symbol, &mut rows)?;
@@ -813,13 +806,7 @@ impl<'a> Context<'a> {
                     return Ok(rows);
                 };
                 let locations = self.member_references(identity, &index, true, file)?;
-                for location in locations {
-                    rows.push(RenameEdit {
-                        file: location.file.to_path_buf(),
-                        range: location.range,
-                        text: RenameText::Name,
-                    });
-                }
+                push_location_edits(&mut rows, locations);
                 if let Some(range) = member_declaration_range(self.workspace(), &member) {
                     rows.push(RenameEdit {
                         file: member.file.clone(),
@@ -886,15 +873,9 @@ impl<'a> Context<'a> {
                     }
                     SourceRange::new(&map, selection.clone())
                 };
-                for location in
-                    self.inline_field_references(decl_file, selection, name, file, true)?
-                {
-                    rows.push(RenameEdit {
-                        file: location.file.to_path_buf(),
-                        range: location.range,
-                        text: RenameText::Name,
-                    });
-                }
+                let locations =
+                    self.inline_field_references(decl_file, selection, name, file, true)?;
+                push_location_edits(&mut rows, locations);
                 rows.push(RenameEdit {
                     file: decl_file.clone(),
                     range,
@@ -962,74 +943,61 @@ impl<'a> Context<'a> {
         new_name: &str,
         rows: &mut Vec<RenameEdit>,
     ) -> Result<(), (i32, String)> {
-        let workspace = self.workspace();
-        let Some(stub) = workspace.files.get(file) else {
+        if old_name == new_name {
             return Ok(());
-        };
-        let directory = file.parent().map(Path::to_path_buf);
-        let package = stub.package.clone();
-        let methods: Vec<(&PathBuf, &Symbol)> = workspace
-            .files
-            .iter()
-            .filter(|(path, candidate)| {
-                path.parent().map(Path::to_path_buf) == directory && candidate.package == package
-            })
-            .flat_map(|(path, candidate)| {
-                candidate
-                    .symbols
-                    .iter()
-                    .filter(move |symbol| symbol.is_method())
-                    .map(move |symbol| (path, symbol))
-            })
-            .collect();
-        for (method_file, symbol) in methods {
-            self.check_cancelled()?;
-            if symbol.receiver.as_deref() != Some(owner) {
-                continue;
-            }
-            let Some(source) = workspace.source(method_file) else {
-                continue;
-            };
-            let Some(span) = receiver_span(&source, symbol) else {
-                continue;
-            };
-            let receiver_name = &source[span.clone()];
-            if receiver_name != old_name || receiver_name == new_name {
-                continue;
-            }
-            let Some(candidate_stub) = workspace.files.get(method_file) else {
-                continue;
-            };
-            let spans = lexical_name_spans(&source, candidate_stub, old_name);
-            if spans.is_empty() {
-                continue;
-            }
-            let target_decl = [
-                u32::try_from(span.start).unwrap_or(u32::MAX),
-                u32::try_from(span.end).unwrap_or(u32::MAX),
-            ];
-            let map = SourceMap::new(&source);
-            for ident_span in spans {
-                let key = [ident_span.start as u32, ident_span.end as u32];
-                let Some(SemanticObject::Var {
+        }
+        let mut candidates = self.same_package_files(file);
+        candidates.retain(|(_, stub)| {
+            stub.symbols
+                .iter()
+                .any(|symbol| symbol.is_method() && symbol.receiver.as_deref() == Some(owner))
+        });
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut active_file: Option<&Path> = None;
+        let mut target_decls: Vec<[u32; 2]> = Vec::new();
+        self.search_occurrences(
+            candidates,
+            OccurrenceSearch::new(old_name),
+            |method_file, stub, source, map, ident_span, obj| {
+                if active_file != Some(method_file) {
+                    active_file = Some(method_file);
+                    target_decls.clear();
+                    for symbol in &stub.symbols {
+                        if symbol.is_method()
+                            && symbol.receiver.as_deref() == Some(owner)
+                            && let Some(span) = receiver_span(source, symbol)
+                            && &source[span.clone()] == old_name
+                        {
+                            target_decls.push([
+                                u32::try_from(span.start).unwrap_or(u32::MAX),
+                                u32::try_from(span.end).unwrap_or(u32::MAX),
+                            ]);
+                        }
+                    }
+                }
+                if target_decls.is_empty() {
+                    return Ok(());
+                }
+                if let SemanticObject::Var {
                     origin:
                         SymbolOrigin::Local {
                             span: decl_span, ..
                         },
                     ..
-                }) = self.with_sema(|sema| sema.resolve_offset(method_file, &source, key))
-                else {
-                    continue;
-                };
-                if decl_span == target_decl {
+                } = obj
+                    && target_decls.contains(&decl_span)
+                {
                     rows.push(RenameEdit {
-                        file: method_file.clone(),
-                        range: SourceRange::new(&map, ident_span),
+                        file: method_file.to_path_buf(),
+                        range: SourceRange::new(map, ident_span),
                         text: RenameText::Name,
                     });
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -1045,17 +1013,11 @@ impl<'a> Context<'a> {
             return Ok(());
         }
         let workspace = self.workspace();
-        let mut candidates = self.resolver().reference_candidates(target_file, symbol);
-        let scope = workspace.reference_scope(self.file());
-        candidates.retain(|(candidate, _)| scope.contains(candidate, target_file));
+        let candidates = self.scoped_symbol_candidates(target_file, symbol, self.file());
         let target_import = workspace.import_path(target_file);
         for (file, stub) in candidates {
             self.check_cancelled()?;
-            let qualifier = stub
-                .imports
-                .iter()
-                .find(|import| Some(import.path.as_str()) == target_import.as_deref())
-                .and_then(|import| workspace.import_name(import))
+            let qualifier = target_import_alias(workspace, stub, target_import.as_deref())
                 .unwrap_or_default()
                 .to_owned();
             let owners: Vec<&str> = stub
@@ -1111,13 +1073,7 @@ impl<'a> Context<'a> {
                     continue;
                 };
                 let locations = self.member_references(identity, &index, true, file)?;
-                for location in locations {
-                    rows.push(RenameEdit {
-                        file: location.file.to_path_buf(),
-                        range: location.range,
-                        text: RenameText::Name,
-                    });
-                }
+                push_location_edits(rows, locations);
             }
         }
         Ok(())
@@ -1148,7 +1104,10 @@ impl<'a> Context<'a> {
             return Ok(());
         }
         let (decl_file, decl_range) = match target {
-            Target::Global { file, symbol } => (file.as_path(), lsp_range(symbol.selection)),
+            Target::Global { file, symbol } => (
+                file.as_path(),
+                SourceRange::indexed_selection(&symbol.selection),
+            ),
             Target::Member(key) => {
                 let Some(member) = key.resolve(self.workspace()) else {
                     return Ok(());
@@ -1220,18 +1179,13 @@ impl<'a> Context<'a> {
             _ => return None,
         };
         let workspace = self.workspace();
-        let (path, stub) = workspace.files.get_key_value(target_file)?;
-        let directory = path.parent()?;
-        if stub.package.is_empty() {
+        let stub = workspace.files.get(target_file)?;
+        if target_file.parent().is_none() || stub.package.is_empty() {
             return None;
         }
-        let package = stub.package.clone();
-        let mut files: Vec<&PathBuf> = workspace
-            .files
-            .iter()
-            .filter(|(candidate, stub)| {
-                candidate.parent() == Some(directory) && stub.package == package
-            })
+        let mut files: Vec<&PathBuf> = self
+            .same_package_files(target_file)
+            .into_iter()
             .map(|(candidate, _)| candidate)
             .collect();
         files.sort();
@@ -1353,54 +1307,29 @@ impl<'a> Context<'a> {
         let Some(decl_stub) = workspace.files.get(target_file) else {
             return Ok(Vec::new());
         };
-        let declaring_package = decl_stub.package.clone();
-        let candidates: Vec<&PathBuf> = if mode == LinkMode::Type || receiver.is_some() {
-            self.resolver()
-                .dependent_candidates(target_file)
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect()
+        let declaring_package = decl_stub.package.as_str();
+        let candidates = if mode == LinkMode::Type || receiver.is_some() {
+            self.resolver().dependent_candidates(target_file)
         } else {
-            self.resolver()
-                .reference_candidates(
-                    target_file,
-                    match target {
-                        Target::Global { symbol, .. } => symbol,
-                        _ => return Ok(Vec::new()),
-                    },
-                )
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect()
+            let Target::Global { symbol, .. } = target else {
+                return Ok(Vec::new());
+            };
+            self.resolver().reference_candidates(target_file, symbol)
         };
         let import_path = workspace.import_path(target_file);
         let mut edits = Vec::new();
         let mut seen = HashSet::new();
-        for candidate in candidates {
+        for (candidate, stub) in candidates {
             self.check_cancelled()?;
             if !seen.insert(candidate.as_path()) {
                 continue;
             }
-            let Some(stub) = workspace.files.get(candidate) else {
-                continue;
-            };
-            let same_package =
-                candidate.parent() == target_file.parent() && stub.package == declaring_package;
-            let expected_prefix = if same_package {
-                None
-            } else {
-                let alias = import_path.as_deref().and_then(|import| {
-                    stub.imports
-                        .iter()
-                        .find(|candidate| candidate.path == import)
-                        .and_then(|import| workspace.import_name(import))
-                });
-                Some(
-                    alias
-                        .map_or_else(|| declaring_package.as_str(), |alias| alias)
-                        .to_owned(),
-                )
-            };
+            let same_package = is_same_package(candidate, stub, target_file, declaring_package);
+            let expected_prefix = (!same_package).then(|| {
+                target_import_alias(workspace, stub, import_path.as_deref())
+                    .unwrap_or(declaring_package)
+                    .to_owned()
+            });
             let Some(source) = workspace.source(candidate) else {
                 continue;
             };
@@ -1958,16 +1887,24 @@ fn utf16_to_byte_column(line: &str, utf16_column: u32) -> usize {
     line.len() + 1
 }
 
-fn lsp_range(range: tower_lsp::lsp_types::Range) -> SourceRange {
-    SourceRange {
-        start: lsp_position(range.start),
-        end: lsp_position(range.end),
+fn push_location_edits(rows: &mut Vec<RenameEdit>, locations: Vec<SourceLocation<'_>>) {
+    for location in locations {
+        rows.push(RenameEdit {
+            file: location.file.to_path_buf(),
+            range: location.range,
+            text: RenameText::Name,
+        });
     }
 }
 
-fn lsp_position(position: tower_lsp::lsp_types::Position) -> SourcePosition {
-    SourcePosition {
-        line: position.line,
-        utf16_column: position.character,
-    }
+fn target_import_alias<'a>(
+    workspace: &'a Workspace,
+    stub: &'a IndexedFile,
+    target_import: Option<&str>,
+) -> Option<&'a str> {
+    let target_import = target_import?;
+    stub.imports
+        .iter()
+        .find(|import| import.path == target_import)
+        .and_then(|import| workspace.import_name(import))
 }
