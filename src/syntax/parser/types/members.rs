@@ -1,7 +1,6 @@
 //! Struct fields, interface methods and type terms retain compact name spans.
 use crate::syntax::ast::types::{
-    FieldNode, InterfaceMember, InterfaceMemberNode, MAX_TYPE_NODES, TypeField, TypeNodeId,
-    TypeNodeKind, TypeReference, TypeTreeKind,
+    FieldNode, InterfaceMember, InterfaceMemberNode, TypeField, TypeNodeId, TypeTreeKind,
 };
 use crate::syntax::parser::expression::Parser;
 use crate::syntax::parser::types::tree::TypeTreeBuilder;
@@ -96,18 +95,12 @@ impl Parser<'_> {
                 "expected field name or embedded named type",
             );
         }
-        let mut field = self.type_parameter_field(depth, tree.as_deref_mut());
+        let mut field = self.parameter_field_with_tree(false, depth, tree.as_deref_mut());
         let mut names: Vec<_> = field.name.iter().cloned().collect();
         let mut grouped = false;
-        while field.annotation.is_none()
-            && self
-                .tokens
-                .peek()
-                .is_some_and(|token| token.kind == TokenKind::Comma)
-        {
+        while field.annotation.is_none() && self.eat_kind(TokenKind::Comma) {
             grouped = true;
-            self.tokens.next();
-            field = self.type_parameter_field(depth, tree.as_deref_mut());
+            field = self.parameter_field_with_tree(false, depth, tree.as_deref_mut());
             names.extend(field.name.iter().cloned());
         }
         let mut bare_embedded_ty = None;
@@ -116,25 +109,13 @@ impl Parser<'_> {
         } else if field.annotation.is_none()
             && let Some(name) = field.name.clone()
         {
-            self.type_references.push(TypeReference {
-                qualifier: None,
-                name: name.clone(),
-            });
             // A bare embedded type name does not pass through `type_syntax`.
-            self.record_type_node(TypeNodeKind::Name, name.clone());
-            if let Some(t) = tree.as_deref_mut() {
-                let span = TypeTreeBuilder::span32(name.clone());
-                bare_embedded_ty = Some(t.push_node(TypeTreeKind::Name { span }, name));
-            }
+            bare_embedded_ty = self.record_bare_type_name(name, tree.as_deref_mut());
         }
         if field.variadic {
             self.error(first.span.clone(), "struct field cannot be variadic");
         }
-        let tag = if self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::String)
-        {
+        let tag = if self.at(TokenKind::String) {
             self.tokens.next().map(|token| token.span)
         } else {
             None
@@ -144,54 +125,54 @@ impl Parser<'_> {
             if grouped && field.annotation.is_none() {
                 let missing_ty = t.push_missing(first.span);
                 for name in &names {
-                    if t.is_overflowed() || local_fields.len() >= MAX_TYPE_NODES {
-                        t.mark_overflow();
+                    if !t.push_local(
+                        local_fields,
+                        FieldNode {
+                            name: Some(TypeTreeBuilder::span32(name.clone())),
+                            ty: missing_ty,
+                            embedded: false,
+                            tag: tag32.clone(),
+                        },
+                    ) {
                         break;
                     }
-                    local_fields.push(FieldNode {
-                        name: Some(TypeTreeBuilder::span32(name.clone())),
-                        ty: missing_ty,
-                        embedded: false,
-                        tag: tag32.clone(),
-                    });
                 }
             } else if let Some(ty) = bare_embedded_ty {
-                if t.is_overflowed() || local_fields.len() >= MAX_TYPE_NODES {
-                    t.mark_overflow();
-                } else {
-                    local_fields.push(FieldNode {
+                t.push_local(
+                    local_fields,
+                    FieldNode {
                         name: field.name.clone().map(TypeTreeBuilder::span32),
                         ty,
                         embedded: true,
                         tag: tag32,
-                    });
-                }
+                    },
+                );
             } else if let Some(ann) = field.annotation.clone() {
                 let ty = field.ty.unwrap_or_else(|| t.push_missing(ann));
                 if names.is_empty() {
-                    if t.is_overflowed() || local_fields.len() >= MAX_TYPE_NODES {
-                        t.mark_overflow();
-                    } else {
-                        let name = t.embedded_field_name(ty);
-                        local_fields.push(FieldNode {
+                    let name = t.embedded_field_name(ty);
+                    t.push_local(
+                        local_fields,
+                        FieldNode {
                             name,
                             ty,
                             embedded: true,
                             tag: tag32,
-                        });
-                    }
+                        },
+                    );
                 } else {
                     for name in &names {
-                        if t.is_overflowed() || local_fields.len() >= MAX_TYPE_NODES {
-                            t.mark_overflow();
+                        if !t.push_local(
+                            local_fields,
+                            FieldNode {
+                                name: Some(TypeTreeBuilder::span32(name.clone())),
+                                ty,
+                                embedded: false,
+                                tag: tag32.clone(),
+                            },
+                        ) {
                             break;
                         }
-                        local_fields.push(FieldNode {
-                            name: Some(TypeTreeBuilder::span32(name.clone())),
-                            ty,
-                            embedded: false,
-                            tag: tag32.clone(),
-                        });
                     }
                 }
             }
@@ -225,18 +206,24 @@ impl Parser<'_> {
     pub(super) fn type_elem_tree(
         &mut self,
         depth: usize,
+        tree: Option<&mut TypeTreeBuilder>,
+    ) -> (Range<usize>, Option<TypeNodeId>) {
+        self.type_elem_tree_with_inference(depth, true, tree)
+    }
+
+    pub(in crate::syntax::parser) fn type_elem_tree_with_inference(
+        &mut self,
+        depth: usize,
+        first_inferred_array: bool,
         mut tree: Option<&mut TypeTreeBuilder>,
     ) -> (Range<usize>, Option<TypeNodeId>) {
         let start = self
             .tokens
             .peek()
             .map_or(self.source.len(), |token| token.span.start);
-        let (first_end, first_id) = self.type_term_tree(depth, tree.as_deref_mut());
-        if !self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::Or)
-        {
+        let (first_end, first_id) =
+            self.type_term_tree(depth, first_inferred_array, tree.as_deref_mut());
+        if !self.at(TokenKind::Or) {
             return (start..first_end, first_id);
         }
         let mut end = first_end;
@@ -244,20 +231,11 @@ impl Parser<'_> {
         if let Some(id) = first_id {
             local_terms.push(id);
         }
-        while self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::Or)
-        {
-            self.tokens.next();
-            let (term_end, term_id) = self.type_term_tree(depth, tree.as_deref_mut());
+        while self.eat_kind(TokenKind::Or) {
+            let (term_end, term_id) = self.type_term_tree(depth, true, tree.as_deref_mut());
             end = term_end;
             if let (Some(t), Some(id)) = (tree.as_deref_mut(), term_id) {
-                if t.is_overflowed() || local_terms.len() >= MAX_TYPE_NODES {
-                    t.mark_overflow();
-                } else {
-                    local_terms.push(id);
-                }
+                t.push_local(&mut local_terms, id);
             }
         }
         let id = tree.map(|t| {
@@ -270,18 +248,16 @@ impl Parser<'_> {
     fn type_term_tree(
         &mut self,
         depth: usize,
+        inferred_array: bool,
         mut tree: Option<&mut TypeTreeBuilder>,
     ) -> (usize, Option<TypeNodeId>) {
-        let tilde_start = if self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::Tilde)
-        {
+        let tilde_start = if self.at(TokenKind::Tilde) {
             Some(self.tokens.next().expect("peeked tilde").span.start)
         } else {
             None
         };
-        let (span, inner_id) = self.type_with_inference(depth + 1, true, tree.as_deref_mut());
+        let (span, inner_id) =
+            self.type_with_inference(depth + 1, inferred_array, tree.as_deref_mut());
         let end = span.end;
         let id = match (tilde_start, tree, inner_id) {
             (Some(tilde), Some(t), Some(inner)) => {
@@ -299,10 +275,7 @@ impl Parser<'_> {
         mut tree: Option<&mut TypeTreeBuilder>,
         local_members: &mut Vec<InterfaceMemberNode>,
     ) {
-        if self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::Ident)
+        if self.at(TokenKind::Ident)
             && self
                 .tokens
                 .clone()
@@ -323,14 +296,13 @@ impl Parser<'_> {
                 container,
             });
             if let (Some(t), Some(sig)) = (tree, sig_id) {
-                if t.is_overflowed() || local_members.len() >= MAX_TYPE_NODES {
-                    t.mark_overflow();
-                } else {
-                    local_members.push(InterfaceMemberNode::Method {
+                t.push_local(
+                    local_members,
+                    InterfaceMemberNode::Method {
                         name: TypeTreeBuilder::span32(name),
                         sig,
-                    });
-                }
+                    },
+                );
             }
         } else {
             let (annotation, ty_id) = self.type_elem_tree(depth, tree.as_deref_mut());
@@ -340,11 +312,7 @@ impl Parser<'_> {
                 container,
             });
             if let (Some(t), Some(ty)) = (tree, ty_id) {
-                if t.is_overflowed() || local_members.len() >= MAX_TYPE_NODES {
-                    t.mark_overflow();
-                } else {
-                    local_members.push(InterfaceMemberNode::Embedded(ty));
-                }
+                t.push_local(local_members, InterfaceMemberNode::Embedded(ty));
             }
         }
     }

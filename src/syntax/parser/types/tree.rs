@@ -5,7 +5,7 @@ use crate::syntax::ast::types::{
 };
 use std::ops::Range;
 
-pub(super) struct TypeTreeBuilder {
+pub(in crate::syntax::parser) struct TypeTreeBuilder {
     nodes: Vec<TypeTreeNode>,
     fields: Vec<FieldNode>,
     interface_members: Vec<InterfaceMemberNode>,
@@ -39,21 +39,27 @@ impl TypeTreeBuilder {
         }
     }
 
-    pub(super) fn span32(span: Range<usize>) -> Range<u32> {
+    pub(in crate::syntax::parser) fn span32(span: Range<usize>) -> Range<u32> {
         let start = u32::try_from(span.start).unwrap_or(u32::MAX);
         let end = u32::try_from(span.end).unwrap_or(u32::MAX);
         start..end
     }
 
-    pub(super) fn is_overflowed(&self) -> bool {
-        self.overflowed
+    pub(in crate::syntax::parser) fn push_local<T>(&mut self, list: &mut Vec<T>, item: T) -> bool {
+        if self.overflowed || list.len() >= MAX_TYPE_NODES {
+            self.overflowed = true;
+            false
+        } else {
+            list.push(item);
+            true
+        }
     }
 
-    pub(super) fn mark_overflow(&mut self) {
-        self.overflowed = true;
-    }
-
-    pub(super) fn push_node(&mut self, kind: TypeTreeKind, span: Range<usize>) -> TypeNodeId {
+    pub(in crate::syntax::parser) fn push_node(
+        &mut self,
+        kind: TypeTreeKind,
+        span: Range<usize>,
+    ) -> TypeNodeId {
         if self.overflowed || self.nodes.len() >= MAX_TYPE_NODES {
             self.overflowed = true;
             return TypeNodeId(0);
@@ -66,7 +72,7 @@ impl TypeTreeBuilder {
         id
     }
 
-    pub(super) fn push_missing(&mut self, span: Range<usize>) -> TypeNodeId {
+    pub(in crate::syntax::parser) fn push_missing(&mut self, span: Range<usize>) -> TypeNodeId {
         self.push_node(TypeTreeKind::Missing, span)
     }
 

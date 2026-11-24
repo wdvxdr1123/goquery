@@ -1,28 +1,22 @@
 //! Extracts shallow named embeddings with bounded per-member token storage.
 mod named;
 mod search;
+use crate::syntax::ast::AggregateMember;
 use crate::syntax::ast::declarations::{CompactStr, MemberName, TypeConstructor, TypeInfo};
 use crate::syntax::lexer::Lexer;
 use crate::syntax::token::{Token, TokenKind};
-
-struct ScannedTypeInfo {
-    constructor: TypeConstructor,
-    embeddings_complete: bool,
-    direct_methods_mask: u64,
-    embedded: Vec<CompactStr>,
-    members: Vec<CompactStr>,
-}
 
 pub(super) fn type_info(
     source: &str,
     constructor: TypeConstructor,
     offset: usize,
 ) -> Option<Box<TypeInfo>> {
-    let parameter_end = u16::try_from(type_parameter_end(source).unwrap_or(0)).unwrap_or(u16::MAX);
+    let param_end = type_parameter_end(source);
+    let parameter_end = u16::try_from(param_end.unwrap_or(0)).unwrap_or(u16::MAX);
     if matches!(
         constructor,
         TypeConstructor::Named | TypeConstructor::Pointer | TypeConstructor::Unknown
-    ) && let Some(target) = named::target(source)
+    ) && let Some(target) = named::target_with_parameter_end(source, param_end)
     {
         return Some(Box::new(TypeInfo {
             parameter_end,
@@ -41,7 +35,7 @@ pub(super) fn type_info(
         }
         TypeConstructor::Struct | TypeConstructor::Interface => (offset, constructor),
         TypeConstructor::Unknown => {
-            let (offset, interface) = search::root(source)?;
+            let (offset, interface) = search::root_with_parameter_end(source, param_end)?;
             let constructor = if interface {
                 TypeConstructor::Interface
             } else {
@@ -51,91 +45,203 @@ pub(super) fn type_info(
         }
         _ => return None,
     };
-    // Type arguments affect member types, not their declaration identities.
-    let scanned = scan(&source[offset..]);
-    let semantic = scanned.is_some();
-    let mut info = scanned.unwrap_or(ScannedTypeInfo {
-        constructor,
-        embeddings_complete: false,
-        direct_methods_mask: 0,
-        embedded: Vec::new(),
-        members: Vec::new(),
-    });
-    let mut search_members: Vec<MemberName> = Vec::new();
-    search::walk(source, offset, "", 0, &mut |member, direct| {
-        if semantic
-            && member.container == offset
-            && member.selection.start == member.annotation.start
-            && let Some((field, embedding)) = generic_embedding(&source[member.annotation.clone()])
-        {
-            // The shallow scanner treats brackets as opaque. Recover the
-            // embedded identity without retaining an argument syntax tree.
-            info.members.retain(|name| *name != field);
-            info.embedded.push(embedding.into());
-        }
-        if !direct || info.members.is_empty() {
-            search_members.push(member.symbol);
-        }
-    });
-    Some(Box::new(TypeInfo {
+    Some(Box::new(scan_aggregate(
+        source,
+        offset,
         parameter_end,
-        constructor: info.constructor,
-        embeddings_complete: info.embeddings_complete,
-        direct_methods_mask: info.direct_methods_mask,
-        target: None,
-        embedded: info.embedded.into_boxed_slice(),
-        members: info.members.into_boxed_slice(),
-        search_members: search_members.into_boxed_slice(),
-    }))
+        constructor,
+    )))
 }
 
-fn generic_embedding(source: &str) -> Option<(String, String)> {
-    if source.len() > 16 * 1024 {
+struct AggregateSummary {
+    complete: bool,
+    direct_methods_mask: u64,
+    embedded: Vec<CompactStr>,
+    members: Vec<CompactStr>,
+}
+
+impl AggregateSummary {
+    fn new() -> Self {
+        Self {
+            complete: true,
+            direct_methods_mask: 0,
+            embedded: Vec::new(),
+            members: Vec::new(),
+        }
+    }
+
+    fn classify_member(
+        &mut self,
+        source: &str,
+        interface: bool,
+        header: &[Token],
+        scan: &search::MemberScan,
+    ) {
+        let mut leading_end = 0;
+        let mut expect_name = true;
+        let mut name_count = 0usize;
+        while leading_end < header.len() {
+            let kind = header[leading_end].kind;
+            if expect_name && kind == TokenKind::Ident {
+                name_count += 1;
+                expect_name = false;
+                leading_end += 1;
+            } else if !expect_name && kind == TokenKind::Comma {
+                expect_name = true;
+                leading_end += 1;
+            } else {
+                break;
+            }
+        }
+        // X[N] may be an embedded instantiation; X[N]T is an explicit field.
+        // Complex named field annotations cannot hide a root embedding.
+        let explicit_field = !interface
+            && name_count > 0
+            && leading_end < header.len()
+            && (field_type_start(header[leading_end].kind)
+                || header[leading_end].kind == TokenKind::LBrack
+                    && header[leading_end + 1..].iter().any(|token| {
+                        field_type_start(token.kind) || token.kind == TokenKind::LBrack
+                    }));
+        let method = interface
+            && header.len() >= 2
+            && header[0].kind == TokenKind::Ident
+            && header[1].kind == TokenKind::LParen;
+        let opaque = scan.has_group || header.len() > 5;
+        self.complete &= !opaque || method || explicit_field;
+        if !opaque && let Some(name) = embedded_name(source, header) {
+            self.embedded.push(name.into());
+        } else if !search::is_named_member(interface, header)
+            && let Some(embedding) = generic_embedding(source, header, scan.end)
+        {
+            // Recover the embedded instantiation identity without retaining an
+            // argument syntax tree.
+            self.embedded.push(embedding.into());
+        } else {
+            if method && name_count == 1 {
+                let name = &source[header[0].span.clone()];
+                if name != "_" {
+                    self.direct_methods_mask |= TypeInfo::method_name_bit(name);
+                }
+            }
+            self.members.extend(
+                header[..leading_end]
+                    .iter()
+                    .filter(|token| token.kind == TokenKind::Ident)
+                    .map(|token| CompactStr::from(&source[token.span.clone()])),
+            );
+        }
+    }
+}
+
+fn scan_aggregate(
+    source: &str,
+    offset: usize,
+    parameter_end: u16,
+    fallback_constructor: TypeConstructor,
+) -> TypeInfo {
+    let Some((interface, mut tokens)) = search::open_aggregate(source, offset) else {
+        return TypeInfo {
+            parameter_end,
+            constructor: fallback_constructor,
+            embeddings_complete: false,
+            direct_methods_mask: 0,
+            target: None,
+            embedded: Box::default(),
+            members: Box::default(),
+            search_members: Box::default(),
+        };
+    };
+    // Type arguments affect member types, not their declaration identities.
+    let body = &source[offset..];
+    let mut header = Vec::new();
+    let mut summary = AggregateSummary::new();
+    let mut search_members: Vec<MemberName> = Vec::new();
+    let mut closed = false;
+    let mut malformed_depth = false;
+    let mut remaining = 4096usize;
+    let mut name_bytes = 256 * 1024usize;
+    loop {
+        let scan = search::read_member_header(&mut tokens, &mut header);
+        malformed_depth |= scan.unmatched_closing || scan.group_unclosed;
+        if scan.truncated {
+            summary.complete = false;
+            break;
+        }
+        if !header.is_empty() {
+            if scan.terminated && !malformed_depth {
+                summary.classify_member(body, interface, &header, &scan);
+            }
+            if remaining > 0 {
+                let members_empty = summary.members.is_empty();
+                let mut visit = |member: AggregateMember, direct: bool| {
+                    if !direct || members_empty {
+                        search_members.push(member.symbol);
+                    }
+                };
+                let mut sink = search::Sink {
+                    remaining,
+                    name_bytes,
+                    visit: &mut visit,
+                };
+                search::field(
+                    source,
+                    offset,
+                    "",
+                    0,
+                    interface,
+                    (&header, scan.end),
+                    &mut sink,
+                );
+                remaining = sink.remaining;
+                name_bytes = sink.name_bytes;
+            }
+        }
+        if scan.hit_rbrace {
+            closed = !malformed_depth;
+            break;
+        }
+        if !scan.terminated {
+            break;
+        }
+    }
+    TypeInfo {
+        parameter_end,
+        constructor: if interface {
+            TypeConstructor::Interface
+        } else {
+            TypeConstructor::Struct
+        },
+        embeddings_complete: summary.complete && closed,
+        direct_methods_mask: if closed {
+            summary.direct_methods_mask
+        } else {
+            0
+        },
+        target: None,
+        embedded: summary.embedded.into_boxed_slice(),
+        members: summary.members.into_boxed_slice(),
+        search_members: search_members.into_boxed_slice(),
+    }
+}
+
+fn generic_embedding(source: &str, header: &[Token], end: usize) -> Option<String> {
+    let type_end = header
+        .last()
+        .filter(|token| token.kind == TokenKind::String)
+        .map_or(end, |token| token.span.start);
+    let annotation = &source[header[0].span.start..type_end];
+    if annotation.len() > 16 * 1024 {
         return None;
     }
-    let mut tokens = Lexer::new(source).peekable();
-    if tokens.peek()?.kind == TokenKind::Mul {
-        tokens.next();
-    }
-    let token = tokens
-        .next()
-        .filter(|token| token.kind == TokenKind::Ident)?;
-    let mut field = source[token.span].to_owned();
-    let mut name = field.clone();
-    if tokens
-        .peek()
-        .is_some_and(|token| token.kind == TokenKind::Period)
-    {
-        tokens.next();
-        let token = tokens
-            .next()
-            .filter(|token| token.kind == TokenKind::Ident)?;
-        field = source[token.span].to_owned();
-        name.push('.');
-        name.push_str(&field);
-    }
+    let mut tokens = Lexer::new(annotation).peekable();
+    let (_, mut name) = named::qualified_name(annotation, &mut tokens, false)?;
     let opening = tokens
         .next()
         .filter(|token| token.kind == TokenKind::LBrack)?;
-    // Store tokens, not arbitrary whitespace/comments from the closed source.
-    // Separators preserve adjacent identifiers in anonymous argument types.
-    name.push('[');
-    let arguments = source[opening.span.end..].trim_end();
-    for token in Lexer::new(arguments) {
-        if token.inserted && token.span.start == arguments.len() {
-            continue;
-        }
-        name.push(' ');
-        if token.kind == TokenKind::Semicolon {
-            name.push(';');
-        } else {
-            name.push_str(&arguments[token.span]);
-        }
-        if name.len() > 16 * 1024 {
-            return None;
-        }
-    }
-    Some((field, name))
+    let arguments = annotation[opening.span.end..].trim_end();
+    named::append_bracketed_tokens(arguments, &mut Lexer::new(arguments), &mut name, false)
+        .then_some(name)
 }
 
 /// Returns aggregate search names and spans, including nested/embedded members.
@@ -143,7 +249,7 @@ fn generic_embedding(source: &str) -> Option<(String, String)> {
 /// Walking is bounded to 64 nested aggregates, 4,096 names, 256 KiB of name
 /// bytes, 16 KiB per name and 8,192 header tokens per member. Results are partial
 /// when a bound is reached.
-pub fn aggregate_members(source: &str) -> Vec<crate::syntax::ast::AggregateMember> {
+pub fn aggregate_members(source: &str) -> Vec<AggregateMember> {
     let mut names = Vec::new();
     if let Some((offset, _)) = search::root(source) {
         search::walk(source, offset, "", 0, &mut |member, _| names.push(member));
@@ -161,120 +267,6 @@ pub fn type_parameter_end(source: &str) -> Option<usize> {
     named::parameter_end(source)
 }
 
-fn scan(source: &str) -> Option<ScannedTypeInfo> {
-    let mut tokens = Lexer::new(source).peekable();
-    // Generic parameter identities require substitution-aware type resolution.
-    if tokens.peek()?.kind == TokenKind::LBrack {
-        return None;
-    }
-    let kind = tokens.next()?.kind;
-    if !matches!(kind, TokenKind::Struct | TokenKind::Interface)
-        || tokens.next()?.kind != TokenKind::LBrace
-    {
-        return None;
-    }
-    let mut embedded: Vec<CompactStr> = Vec::new();
-    let mut members: Vec<CompactStr> = Vec::new();
-    let mut names: Vec<Token> = Vec::new();
-    let mut leading = true;
-    let mut expect_name = true;
-    let mut member = Vec::new();
-    let mut depth = 0;
-    let mut opaque = false;
-    let mut complete = true;
-    let mut closed = false;
-    let mut method = false;
-    let mut explicit_field = false;
-    let mut bracket_field = false;
-    let mut after_brackets = false;
-    let mut direct_methods_mask = 0u64;
-    for token in tokens {
-        if depth == 0 && matches!(token.kind, TokenKind::Semicolon | TokenKind::RBrace) {
-            complete &= !opaque || method || explicit_field;
-            if !opaque && let Some(name) = embedded_name(source, &member) {
-                embedded.push(name.into());
-            } else {
-                if method && names.len() == 1 {
-                    let name = &source[names[0].span.clone()];
-                    if name != "_" {
-                        direct_methods_mask |= TypeInfo::method_name_bit(name);
-                    }
-                }
-                members.extend(
-                    names
-                        .drain(..)
-                        .map(|token: Token| CompactStr::from(&source[token.span])),
-                );
-            }
-            names.clear();
-            leading = true;
-            expect_name = true;
-            member.clear();
-            opaque = false;
-            method = false;
-            explicit_field = false;
-            bracket_field = false;
-            after_brackets = false;
-            if token.kind == TokenKind::RBrace {
-                closed = true;
-                break;
-            }
-            continue;
-        }
-        if depth == 0 && leading {
-            if expect_name && token.kind == TokenKind::Ident {
-                names.push(token.clone());
-                expect_name = false;
-            } else if !expect_name && token.kind == TokenKind::Comma {
-                expect_name = true;
-            } else {
-                leading = false;
-                if kind == TokenKind::Struct && !names.is_empty() {
-                    explicit_field = field_type_start(token.kind);
-                    bracket_field = token.kind == TokenKind::LBrack;
-                }
-            }
-        }
-        // X[N] may be an embedded instantiation; X[N]T is an explicit field.
-        // Complex named field annotations cannot hide a root embedding.
-        if depth == 0 && bracket_field && after_brackets {
-            explicit_field |= field_type_start(token.kind) || token.kind == TokenKind::LBrack;
-        }
-        method |= kind == TokenKind::Interface
-            && depth == 0
-            && token.kind == TokenKind::LParen
-            && member.len() == 1
-            && names.len() == 1;
-        match token.kind {
-            TokenKind::LParen | TokenKind::LBrack | TokenKind::LBrace => {
-                depth += 1;
-                opaque = true;
-            }
-            TokenKind::RParen | TokenKind::RBrack | TokenKind::RBrace => depth -= 1,
-            _ => {}
-        }
-        if bracket_field && token.kind == TokenKind::RBrack && depth == 0 {
-            after_brackets = true;
-        }
-        if depth == 0 && member.len() < 5 {
-            member.push(token);
-        } else {
-            opaque = true;
-        }
-    }
-    Some(ScannedTypeInfo {
-        constructor: if kind == TokenKind::Interface {
-            TypeConstructor::Interface
-        } else {
-            TypeConstructor::Struct
-        },
-        embeddings_complete: complete && closed,
-        direct_methods_mask: if closed { direct_methods_mask } else { 0 },
-        embedded,
-        members,
-    })
-}
-
 fn field_type_start(kind: TokenKind) -> bool {
     matches!(
         kind,
@@ -290,20 +282,10 @@ fn field_type_start(kind: TokenKind) -> bool {
 }
 
 fn embedded_name(source: &str, tokens: &[Token]) -> Option<String> {
-    let mut tokens = tokens.iter().peekable();
-    if tokens.peek()?.kind == TokenKind::Mul {
-        tokens.next();
+    let mut iter = tokens.iter().cloned().peekable();
+    let (_, name) = named::qualified_name(source, &mut iter, false)?;
+    if iter.peek().is_some_and(|t| t.kind == TokenKind::String) {
+        iter.next();
     }
-    let first = tokens.next().filter(|t| t.kind == TokenKind::Ident)?;
-    let mut name = source[first.span.clone()].to_owned();
-    if tokens.peek().is_some_and(|t| t.kind == TokenKind::Period) {
-        tokens.next();
-        let next = tokens.next().filter(|t| t.kind == TokenKind::Ident)?;
-        name.push('.');
-        name.push_str(&source[next.span.clone()]);
-    }
-    if tokens.peek().is_some_and(|t| t.kind == TokenKind::String) {
-        tokens.next();
-    }
-    tokens.next().is_none().then_some(name)
+    iter.next().is_none().then_some(name)
 }

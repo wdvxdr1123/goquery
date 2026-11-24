@@ -1,6 +1,6 @@
 //! Type syntax consumed on demand with a compact `u32`-indexed AST tree.
 use crate::syntax::ast::types::{
-    ChanDir, MAX_TYPE_NODES, TypeNodeId, TypeNodeKind, TypeReference, TypeSyntax, TypeTreeKind,
+    ChanDir, TypeNodeId, TypeNodeKind, TypeReference, TypeSyntax, TypeTreeKind,
 };
 use crate::syntax::parser::expression::Parser;
 use crate::syntax::parser::types::tree::TypeTreeBuilder;
@@ -39,17 +39,10 @@ fn parse(source: &str, end: End, constraint: bool) -> TypeSyntax {
     } else {
         parser.type_with_inference(0, true, Some(&mut builder))
     };
-    while parser
-        .tokens
-        .peek()
-        .is_some_and(|token| token.kind == TokenKind::Semicolon)
-    {
-        parser.tokens.next();
-    }
-    if end == End::Complete
-        && let Some(token) = parser.tokens.next()
-    {
-        parser.error(token.span, "unexpected token after type");
+    if end == End::Complete {
+        parser.finish_trailing("unexpected token after type");
+    } else {
+        parser.skip_semicolons();
     }
     let tree = builder.finish(root);
     TypeSyntax {
@@ -77,11 +70,23 @@ impl Parser<'_> {
         self.type_with_inference(depth, true, None).0
     }
 
-    pub(in crate::syntax::parser) fn array_field_type(&mut self, depth: usize) -> Range<usize> {
-        self.type_with_inference(depth, false, None).0
+    pub(in crate::syntax::parser) fn record_bare_type_name(
+        &mut self,
+        name: Range<usize>,
+        tree: Option<&mut TypeTreeBuilder>,
+    ) -> Option<TypeNodeId> {
+        self.type_references.push(TypeReference {
+            qualifier: None,
+            name: name.clone(),
+        });
+        self.record_type_node(TypeNodeKind::Name, name.clone());
+        tree.map(|t| {
+            let span = TypeTreeBuilder::span32(name.clone());
+            t.push_node(TypeTreeKind::Name { span }, name)
+        })
     }
 
-    pub(super) fn type_with_inference(
+    pub(in crate::syntax::parser) fn type_with_inference(
         &mut self,
         depth: usize,
         inferred_array: bool,
@@ -289,22 +294,9 @@ impl Parser<'_> {
                     }
                 }
                 if qualifier.is_none() {
-                    self.type_references.push(TypeReference {
-                        qualifier: None,
-                        name,
-                    });
-                    self.record_type_node(TypeNodeKind::Name, token.span.clone());
-                    if let Some(t) = tree.as_deref_mut() {
-                        let span = TypeTreeBuilder::span32(token.span.clone());
-                        id = Some(t.push_node(TypeTreeKind::Name { span }, token.span));
-                    }
+                    id = self.record_bare_type_name(name, tree.as_deref_mut());
                 }
-                if self
-                    .tokens
-                    .peek()
-                    .is_some_and(|t| t.kind == TokenKind::LBrack)
-                {
-                    self.tokens.next();
+                if self.eat_kind(TokenKind::LBrack) {
                     let node = self.begin_type_node(TypeNodeKind::Instantiation, start);
                     let mut count = 0;
                     let mut local_args = Vec::new();
@@ -319,11 +311,7 @@ impl Parser<'_> {
                         end = argument.end;
                         count += 1;
                         if let (Some(t), Some(arg_id)) = (tree.as_deref_mut(), arg_id) {
-                            if t.is_overflowed() || local_args.len() >= MAX_TYPE_NODES {
-                                t.mark_overflow();
-                            } else {
-                                local_args.push(arg_id);
-                            }
+                            t.push_local(&mut local_args, arg_id);
                         }
                         if !self.eat_spelling(",") {
                             break;
@@ -368,6 +356,32 @@ impl Parser<'_> {
             true
         } else {
             false
+        }
+    }
+
+    pub(in crate::syntax::parser) fn at(&mut self, kind: TokenKind) -> bool {
+        self.tokens.peek().is_some_and(|token| token.kind == kind)
+    }
+
+    pub(in crate::syntax::parser) fn eat_kind(&mut self, kind: TokenKind) -> bool {
+        if self.at(kind) {
+            self.tokens.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::syntax::parser) fn skip_semicolons(&mut self) {
+        while self.at(TokenKind::Semicolon) {
+            self.tokens.next();
+        }
+    }
+
+    pub(in crate::syntax::parser) fn finish_trailing(&mut self, message: &'static str) {
+        self.skip_semicolons();
+        if let Some(token) = self.tokens.next() {
+            self.error(token.span, message);
         }
     }
 

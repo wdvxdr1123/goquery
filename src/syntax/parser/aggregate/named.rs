@@ -4,80 +4,130 @@ use crate::syntax::ast::expression::{ExprId, ExprKind};
 use crate::syntax::lexer::Lexer;
 use crate::syntax::parser::expression::Parser;
 use crate::syntax::token::{Token, TokenKind};
+use std::iter::Peekable;
 
 /// Token bound for the type-parameter ambiguity decision.
 const MAX_PARAMETER_TOKENS: usize = 8192;
+const MAX_NAME_BYTES: usize = 16 * 1024;
 
-pub(super) fn target(source: &str) -> Option<TypeTarget> {
-    let mut tokens = Lexer::new(source).take(8192).peekable();
-    let generic = tokens.peek()?.kind == TokenKind::LBrack;
-    if generic {
-        let end = parameter_end(source)?;
-        while tokens.peek().is_some_and(|token| token.span.start < end) {
-            tokens.next();
-        }
-    }
-    let alias = tokens.peek()?.kind == TokenKind::Assign;
+/// Skips an optional declaration type-parameter list and optional `=` alias
+/// marker, returning `(generic, alias, body_start_offset)` for the first token
+/// of the type body.
+pub(super) fn body_prefix(
+    source: &str,
+    parameter_end: Option<usize>,
+) -> Option<(bool, bool, usize)> {
+    let first = Lexer::new(source).next()?;
+    let (generic, offset) = if first.kind == TokenKind::LBrack {
+        (true, parameter_end?)
+    } else {
+        (false, 0)
+    };
+    let mut tokens = Lexer::new(&source[offset..]);
+    let mut next = tokens.next()?;
+    let alias = next.kind == TokenKind::Assign;
     if alias {
-        tokens.next();
+        next = tokens.next()?;
     }
-    let body_start = u32::try_from(tokens.peek()?.span.start).ok()?;
+    Some((generic, alias, offset + next.span.start))
+}
+
+/// Parses `[optional *] Ident [. Ident]`, returning `(unqualified_name, full_name)`.
+/// Includes a leading `*` in `full_name` only when `keep_pointer` is true.
+pub(super) fn qualified_name<'a>(
+    source: &'a str,
+    tokens: &mut Peekable<impl Iterator<Item = Token>>,
+    keep_pointer: bool,
+) -> Option<(&'a str, String)> {
     let mut name = String::new();
     if tokens.peek()?.kind == TokenKind::Mul {
         tokens.next();
-        name.push('*');
+        if keep_pointer {
+            name.push('*');
+        }
     }
     let first = tokens
         .next()
         .filter(|token| token.kind == TokenKind::Ident)?;
-    if first.span.len() > 16 * 1024 {
+    if first.span.len() > MAX_NAME_BYTES {
         return None;
     }
-    name.push_str(&source[first.span]);
+    let mut field = &source[first.span];
+    name.push_str(field);
     if tokens
         .peek()
         .is_some_and(|token| token.kind == TokenKind::Period)
     {
         tokens.next();
-        let field = tokens
+        let ident = tokens
             .next()
             .filter(|token| token.kind == TokenKind::Ident)?;
-        if name.len().saturating_add(field.span.len()) >= 16 * 1024 {
+        if name.len().saturating_add(ident.span.len()) >= MAX_NAME_BYTES {
             return None;
         }
+        field = &source[ident.span];
         name.push('.');
-        name.push_str(&source[field.span]);
+        name.push_str(field);
     }
-    if name.len() > 16 * 1024 {
+    if name.len() > MAX_NAME_BYTES {
         return None;
     }
+    Some((field, name))
+}
+
+/// Appends token-normalized `[ ... ]` arguments to `name`.
+/// When `require_balanced` is true, stops when bracket depth reaches 0 and
+/// returns `false` if unclosed.
+pub(super) fn append_bracketed_tokens(
+    source: &str,
+    tokens: &mut impl Iterator<Item = Token>,
+    name: &mut String,
+    require_balanced: bool,
+) -> bool {
+    // Store tokens, not arbitrary whitespace/comments from the closed source.
+    // Separators preserve adjacent identifiers in anonymous argument types.
+    name.push('[');
+    let mut depth = 1usize;
+    for token in tokens {
+        if !require_balanced && token.inserted && token.span.start == source.len() {
+            continue;
+        }
+        match token.kind {
+            TokenKind::LBrack => depth += 1,
+            TokenKind::RBrack => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        name.push(' ');
+        if token.kind == TokenKind::Semicolon {
+            name.push(';');
+        } else {
+            name.push_str(&source[token.span]);
+        }
+        if name.len() > MAX_NAME_BYTES {
+            return false;
+        }
+        if require_balanced && depth == 0 {
+            return true;
+        }
+    }
+    !require_balanced
+}
+
+pub(super) fn target_with_parameter_end(
+    source: &str,
+    param_end: Option<usize>,
+) -> Option<TypeTarget> {
+    let (generic, alias, body_offset) = body_prefix(source, param_end)?;
+    let body_start = u32::try_from(body_offset).ok()?;
+    let body = &source[body_offset..];
+    let mut tokens = Lexer::new(body).take(8192).peekable();
+    let (_, mut name) = qualified_name(body, &mut tokens, true)?;
     if tokens
         .peek()
         .is_some_and(|token| token.kind == TokenKind::LBrack)
     {
         tokens.next();
-        name.push('[');
-        let mut depth = 1usize;
-        for token in tokens.by_ref() {
-            match token.kind {
-                TokenKind::LBrack => depth += 1,
-                TokenKind::RBrack => depth -= 1,
-                _ => {}
-            }
-            name.push(' ');
-            if token.kind == TokenKind::Semicolon {
-                name.push(';');
-            } else {
-                name.push_str(&source[token.span]);
-            }
-            if name.len() > 16 * 1024 {
-                return None;
-            }
-            if depth == 0 {
-                break;
-            }
-        }
-        if depth != 0 {
+        if !append_bracketed_tokens(body, &mut tokens, &mut name, true) {
             return None;
         }
     }
@@ -97,10 +147,15 @@ pub(super) fn target(source: &str) -> Option<TypeTarget> {
 /// `extractName` splits the expression starting at the name and the split is
 /// accepted when a parameter type was found, or the token after it is not `]`.
 pub(super) fn parameter_end(source: &str) -> Option<usize> {
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut depth = 0usize;
+    let mut lexer = Lexer::new(source);
+    let opening = lexer.next()?;
+    if opening.kind != TokenKind::LBrack {
+        return None;
+    }
+    let mut tokens = vec![opening];
+    let mut depth = 1usize;
     let mut closed = false;
-    for token in Lexer::new(source).take(MAX_PARAMETER_TOKENS + 1) {
+    for token in lexer.take(MAX_PARAMETER_TOKENS) {
         match token.kind {
             TokenKind::LBrack => depth += 1,
             TokenKind::RBrack => {

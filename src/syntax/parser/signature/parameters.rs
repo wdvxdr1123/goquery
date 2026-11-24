@@ -1,6 +1,8 @@
 //! Parameter names/types are disambiguated before right-to-left distribution.
 use crate::syntax::ast::signature::Parameter;
+use crate::syntax::ast::types::{ParamNode, TypeNodeId};
 use crate::syntax::parser::expression::Parser;
+use crate::syntax::parser::types::TypeTreeBuilder;
 use crate::syntax::token::TokenKind;
 use std::ops::Range;
 
@@ -14,6 +16,7 @@ pub(in crate::syntax::parser) enum ParameterContext {
 pub(in crate::syntax::parser) struct ParameterField {
     pub(in crate::syntax::parser) name: Option<Range<usize>>,
     pub(in crate::syntax::parser) annotation: Option<Range<usize>>,
+    pub(in crate::syntax::parser) ty: Option<TypeNodeId>,
     pub(in crate::syntax::parser) variadic: bool,
 }
 
@@ -23,6 +26,16 @@ impl Parser<'_> {
         context: ParameterContext,
         depth: usize,
     ) -> (Vec<Parameter>, usize) {
+        let (parameters, _, end) = self.parameter_list_with_tree(context, depth, None);
+        (parameters, end)
+    }
+
+    pub(in crate::syntax::parser) fn parameter_list_with_tree(
+        &mut self,
+        context: ParameterContext,
+        depth: usize,
+        mut tree: Option<&mut TypeTreeBuilder>,
+    ) -> (Vec<Parameter>, Vec<ParamNode>, usize) {
         let types = context == ParameterContext::TypeParameters;
         let (opening, closing) = if types {
             (TokenKind::LBrack, TokenKind::RBrack)
@@ -43,14 +56,8 @@ impl Parser<'_> {
                 self.error(token.span, "expected parameter or closing delimiter");
                 break;
             }
-            fields.push(self.parameter_field(types, depth));
-            if self
-                .tokens
-                .peek()
-                .is_some_and(|token| token.kind == TokenKind::Comma)
-            {
-                self.tokens.next();
-            } else {
+            fields.push(self.parameter_field_with_tree(types, depth, tree.as_deref_mut()));
+            if !self.eat_kind(TokenKind::Comma) {
                 break;
             }
             if self
@@ -73,9 +80,13 @@ impl Parser<'_> {
             let mut inherited = None;
             for field in fields.iter_mut().rev() {
                 if field.annotation.is_some() {
-                    inherited = field.annotation.clone().map(|span| (span, field.variadic));
-                } else if let Some((span, variadic)) = &inherited {
+                    inherited = field
+                        .annotation
+                        .clone()
+                        .map(|span| (span, field.ty, field.variadic));
+                } else if let Some((span, ty, variadic)) = &inherited {
                     field.annotation = Some(span.clone());
+                    field.ty = *ty;
                     field.variadic = *variadic;
                 } else {
                     self.error(start..end, "missing parameter type");
@@ -92,51 +103,96 @@ impl Parser<'_> {
                 if field.annotation.is_none() {
                     field.annotation = field.name.take();
                     if let Some(name) = &field.annotation {
-                        self.type_references
-                            .push(crate::syntax::ast::types::TypeReference {
-                                qualifier: None,
-                                name: name.clone(),
-                            });
                         // `type_syntax` is bypassed for a bare unnamed type name.
-                        self.record_type_node(
-                            crate::syntax::ast::types::TypeNodeKind::Name,
-                            name.clone(),
-                        );
+                        field.ty = self.record_bare_type_name(name.clone(), tree.as_deref_mut());
                     }
                 }
             }
         }
         let count = fields.len();
-        let parameters = fields
-            .into_iter()
-            .enumerate()
-            .map(|(index, field)| {
-                if field.variadic && (context != ParameterContext::Inputs || index + 1 != count) {
-                    self.error(start..end, "variadic type requires final input parameter");
-                }
-                Parameter {
-                    name: field.name,
-                    annotation: field.annotation.unwrap_or(end..end),
-                    variadic: field.variadic,
-                }
-            })
-            .collect();
-        (parameters, end)
+        let mut parameters = Vec::with_capacity(count);
+        let mut param_nodes = Vec::new();
+        for (index, field) in fields.into_iter().enumerate() {
+            if field.variadic && (context != ParameterContext::Inputs || index + 1 != count) {
+                self.error(start..end, "variadic type requires final input parameter");
+            }
+            if let Some(t) = tree.as_deref_mut() {
+                let ty = field.ty.unwrap_or_else(|| t.push_missing(end..end));
+                t.push_local(
+                    &mut param_nodes,
+                    ParamNode {
+                        name: field.name.clone().map(TypeTreeBuilder::span32),
+                        ty,
+                        variadic: field.variadic,
+                    },
+                );
+            }
+            parameters.push(Parameter {
+                name: field.name,
+                annotation: field.annotation.unwrap_or(end..end),
+                variadic: field.variadic,
+            });
+        }
+        (parameters, param_nodes, end)
     }
 
-    pub(in crate::syntax::parser) fn parameter_field(
+    pub(in crate::syntax::parser) fn result_parameters(
+        &mut self,
+        depth: usize,
+        fallback: usize,
+    ) -> (Vec<Parameter>, usize) {
+        let (results, _, end) = self.result_parameters_with_tree(depth, fallback, None);
+        (results, end)
+    }
+
+    pub(in crate::syntax::parser) fn result_parameters_with_tree(
+        &mut self,
+        depth: usize,
+        fallback: usize,
+        mut tree: Option<&mut TypeTreeBuilder>,
+    ) -> (Vec<Parameter>, Vec<ParamNode>, usize) {
+        if self.at(TokenKind::LParen) {
+            self.parameter_list_with_tree(ParameterContext::Results, depth, tree)
+        } else if self
+            .tokens
+            .peek()
+            .is_some_and(|token| starts_type(token.kind))
+        {
+            let (annotation, ty) = self.type_with_inference(depth + 1, true, tree.as_deref_mut());
+            let end = annotation.end;
+            let param_nodes = if let Some(t) = tree {
+                let ty = ty.unwrap_or_else(|| t.push_missing(end..end));
+                vec![ParamNode {
+                    name: None,
+                    ty,
+                    variadic: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            (
+                vec![Parameter {
+                    name: None,
+                    annotation,
+                    variadic: false,
+                }],
+                param_nodes,
+                end,
+            )
+        } else {
+            (Vec::new(), Vec::new(), fallback)
+        }
+    }
+
+    pub(in crate::syntax::parser) fn parameter_field_with_tree(
         &mut self,
         constraints: bool,
         depth: usize,
+        tree: Option<&mut TypeTreeBuilder>,
     ) -> ParameterField {
         let saved = self.tokens.clone();
         let mut name = None;
-        let mut annotation = None;
-        if self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::Ident)
-        {
+        if self.at(TokenKind::Ident) {
             let ident = self.tokens.next().expect("peeked parameter identifier");
             let next = self.tokens.peek().map(|token| token.kind);
             let unnamed = next == Some(TokenKind::Period)
@@ -153,62 +209,24 @@ impl Parser<'_> {
                 }) {
                     return ParameterField {
                         name,
-                        annotation,
+                        annotation: None,
+                        ty: None,
                         variadic: false,
                     };
                 }
             }
         }
-        let variadic = self
-            .tokens
-            .peek()
-            .is_some_and(|token| token.kind == TokenKind::Ellipsis);
-        if variadic {
-            self.tokens.next();
-        }
-        if constraints
-            && self
-                .tokens
-                .peek()
-                .is_some_and(|token| token.kind == TokenKind::Tilde)
-        {
-            let start = self.tokens.next().expect("constraint tilde").span.start;
-            annotation = Some(start..self.type_syntax(depth + 1).end);
+        let variadic = self.eat_kind(TokenKind::Ellipsis);
+        let inferred_array = !(name.is_some() && self.at(TokenKind::LBrack));
+        let (annotation, ty) = if constraints {
+            self.type_elem_tree_with_inference(depth, inferred_array, tree)
         } else {
-            annotation = Some(
-                if name.is_some()
-                    && self
-                        .tokens
-                        .peek()
-                        .is_some_and(|token| token.kind == TokenKind::LBrack)
-                {
-                    self.array_field_type(depth + 1)
-                } else {
-                    self.type_syntax(depth + 1)
-                },
-            );
-        }
-        if constraints {
-            while self
-                .tokens
-                .peek()
-                .is_some_and(|token| token.kind == TokenKind::Or)
-            {
-                self.tokens.next();
-                if self
-                    .tokens
-                    .peek()
-                    .is_some_and(|token| token.kind == TokenKind::Tilde)
-                {
-                    self.tokens.next();
-                }
-                let end = self.type_syntax(depth + 1).end;
-                annotation.as_mut().expect("constraint type").end = end;
-            }
-        }
+            self.type_with_inference(depth + 1, inferred_array, tree)
+        };
         ParameterField {
             name,
-            annotation,
+            annotation: Some(annotation),
+            ty,
             variadic,
         }
     }
@@ -234,7 +252,7 @@ impl Parser<'_> {
     }
 }
 
-pub(super) fn starts_type(kind: TokenKind) -> bool {
+fn starts_type(kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Ident

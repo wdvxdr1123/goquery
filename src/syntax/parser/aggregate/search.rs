@@ -5,20 +5,104 @@ use crate::syntax::token::{Token, TokenKind};
 use std::iter::Peekable;
 use std::ops::Range;
 
-pub(super) fn root(source: &str) -> Option<(usize, bool)> {
-    let mut tokens = Lexer::new(source).peekable();
-    if tokens.peek()?.kind == TokenKind::LBrack {
-        let end = super::named::parameter_end(source)?;
-        while tokens.peek().is_some_and(|token| token.span.start < end) {
-            tokens.next();
-        }
-    }
-    if tokens.peek()?.kind == TokenKind::Assign {
-        tokens.next();
-    }
-    let token = tokens.next()?;
+pub(super) fn root_with_parameter_end(
+    source: &str,
+    parameter_end: Option<usize>,
+) -> Option<(usize, bool)> {
+    let (_, _, start) = super::named::body_prefix(source, parameter_end)?;
+    let token = Lexer::new(&source[start..]).next()?;
     matches!(token.kind, TokenKind::Struct | TokenKind::Interface)
-        .then_some((token.span.start, token.kind == TokenKind::Interface))
+        .then_some((start + token.span.start, token.kind == TokenKind::Interface))
+}
+
+pub(super) fn root(source: &str) -> Option<(usize, bool)> {
+    root_with_parameter_end(source, super::named::parameter_end(source))
+}
+
+pub(super) fn open_aggregate<'a>(
+    source: &'a str,
+    offset: usize,
+) -> Option<(bool, Peekable<Lexer<'a>>)> {
+    let mut tokens = Lexer::new(&source[offset..]).peekable();
+    let kind = tokens.next()?.kind;
+    if !matches!(kind, TokenKind::Struct | TokenKind::Interface)
+        || tokens
+            .next()
+            .is_none_or(|token| token.kind != TokenKind::LBrace)
+    {
+        return None;
+    }
+    Some((kind == TokenKind::Interface, tokens))
+}
+
+pub(super) struct MemberScan {
+    pub(super) end: usize,
+    pub(super) has_group: bool,
+    pub(super) group_unclosed: bool,
+    pub(super) unmatched_closing: bool,
+    pub(super) truncated: bool,
+    pub(super) terminated: bool,
+    pub(super) hit_rbrace: bool,
+}
+
+pub(super) fn read_member_header(
+    tokens: &mut Peekable<Lexer<'_>>,
+    header: &mut Vec<Token>,
+) -> MemberScan {
+    header.clear();
+    let mut end = 0;
+    let mut has_group = false;
+    let mut group_unclosed = false;
+    let mut unmatched_closing = false;
+    let mut truncated = false;
+    while let Some(token) = tokens.peek() {
+        if matches!(token.kind, TokenKind::Semicolon | TokenKind::RBrace) {
+            break;
+        }
+        let token = tokens.next().expect("peeked token exists");
+        if opening(token.kind) {
+            has_group = true;
+            let (group_end, closed) = group(tokens, &token);
+            end = group_end;
+            if !closed {
+                group_unclosed = true;
+            }
+        } else {
+            if matches!(token.kind, TokenKind::RParen | TokenKind::RBrack) {
+                unmatched_closing = true;
+            }
+            end = token.span.end;
+        }
+        if header.len() == 8192 {
+            truncated = true;
+            break;
+        }
+        header.push(token);
+    }
+    let terminator = if truncated { None } else { tokens.next() };
+    MemberScan {
+        end,
+        has_group,
+        group_unclosed,
+        unmatched_closing,
+        truncated,
+        terminated: terminator.is_some(),
+        hit_rbrace: terminator.is_some_and(|token| token.kind == TokenKind::RBrace),
+    }
+}
+
+pub(super) fn is_named_member(interface: bool, header: &[Token]) -> bool {
+    header[0].kind == TokenKind::Ident
+        && if interface {
+            header
+                .get(1)
+                .is_some_and(|token| token.kind == TokenKind::LParen)
+        } else {
+            header.get(1).is_some_and(|token| {
+                !matches!(token.kind, TokenKind::Period | TokenKind::String)
+                    && (token.kind != TokenKind::LBrack || header.len() > 2)
+            })
+        }
 }
 
 pub(super) fn walk(
@@ -36,10 +120,10 @@ pub(super) fn walk(
     walk_inner(source, offset, path, depth, &mut sink);
 }
 
-struct Sink<'a, F> {
-    remaining: usize,
-    name_bytes: usize,
-    visit: &'a mut F,
+pub(super) struct Sink<'a, F> {
+    pub(super) remaining: usize,
+    pub(super) name_bytes: usize,
+    pub(super) visit: &'a mut F,
 }
 
 impl<F: FnMut(AggregateMember, bool)> Sink<'_, F> {
@@ -83,38 +167,17 @@ fn walk_inner(
     if visit.remaining == 0 || depth >= 64 || path.len() > 16 * 1024 {
         return;
     }
-    let mut tokens = Lexer::new(&source[offset..]).peekable();
-    let Some(kind) = tokens.next().map(|token| token.kind) else {
+    let Some((interface, mut tokens)) = open_aggregate(source, offset) else {
         return;
     };
-    if !matches!(kind, TokenKind::Struct | TokenKind::Interface)
-        || tokens
-            .next()
-            .is_none_or(|token| token.kind != TokenKind::LBrace)
-    {
-        return;
-    }
-    let interface = kind == TokenKind::Interface;
+    let mut header = Vec::new();
     loop {
         if visit.remaining == 0 {
             return;
         }
-        let mut header = Vec::new();
-        let mut end = 0;
-        while let Some(token) = tokens.peek() {
-            if matches!(token.kind, TokenKind::Semicolon | TokenKind::RBrace) {
-                break;
-            }
-            let token = tokens.next().expect("peeked token exists");
-            end = if opening(token.kind) {
-                group(&mut tokens, &token)
-            } else {
-                token.span.end
-            };
-            if header.len() == 8192 {
-                return;
-            }
-            header.push(token);
+        let scan = read_member_header(&mut tokens, &mut header);
+        if scan.truncated {
+            return;
         }
         if !header.is_empty() {
             field(
@@ -123,20 +186,17 @@ fn walk_inner(
                 path,
                 depth,
                 interface,
-                (&header, end),
+                (&header, scan.end),
                 visit,
             );
         }
-        if tokens
-            .next()
-            .is_none_or(|token| token.kind == TokenKind::RBrace)
-        {
+        if !scan.terminated || scan.hit_rbrace {
             break;
         }
     }
 }
 
-fn field(
+pub(super) fn field(
     source: &str,
     offset: usize,
     path: &str,
@@ -146,17 +206,7 @@ fn field(
     visit: &mut Sink<'_, impl FnMut(AggregateMember, bool)>,
 ) {
     let first = &header[0];
-    let named = first.kind == TokenKind::Ident
-        && if interface {
-            header
-                .get(1)
-                .is_some_and(|token| token.kind == TokenKind::LParen)
-        } else {
-            header.get(1).is_some_and(|token| {
-                !matches!(token.kind, TokenKind::Period | TokenKind::String)
-                    && (token.kind != TokenKind::LBrack || header.len() > 2)
-            })
-        };
+    let named = is_named_member(interface, header);
     if named {
         let mut names = 1;
         while header
@@ -284,7 +334,7 @@ fn opening(kind: TokenKind) -> bool {
     )
 }
 
-fn group(tokens: &mut Peekable<Lexer<'_>>, first: &Token) -> usize {
+fn group(tokens: &mut Peekable<Lexer<'_>>, first: &Token) -> (usize, bool) {
     let mut depth = 1;
     let mut end = first.span.end;
     for token in tokens.by_ref() {
@@ -297,9 +347,9 @@ fn group(tokens: &mut Peekable<Lexer<'_>>, first: &Token) -> usize {
         ) {
             depth -= 1;
             if depth == 0 {
-                break;
+                return (end, true);
             }
         }
     }
-    end
+    (end, false)
 }
