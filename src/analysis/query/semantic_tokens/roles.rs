@@ -136,7 +136,7 @@ impl TokenLayout {
                 layout.types(&parsed.references, start);
                 layout.aggregate_embedded(source, &parsed, start);
                 layout.signature_names(&parsed.signature_names, start);
-                layout.expressions(source, &parsed.expressions, start, &mut literals);
+                layout.expressions(source, &parsed.expressions, start, None, &mut literals);
             }
             if symbol.is_type()
                 && symbol
@@ -181,7 +181,7 @@ impl TokenLayout {
                 let base = start + assignment.span.end;
                 let parsed = crate::syntax::parse_expression(&source[base..end]);
                 layout.types(&parsed.type_references, base);
-                layout.expressions(source, &parsed.nodes, base, &mut literals);
+                layout.expressions(source, &parsed.nodes, base, None, &mut literals);
             }
         }
 
@@ -204,15 +204,56 @@ impl TokenLayout {
         let mut literals = Vec::new();
         if let Some((sig_base, sig)) = signature {
             self.classify_header(source, sig, sig_base, &mut literals);
-            self.expressions(source, &sig.expressions, sig_base, &mut literals);
+            self.expressions(source, &sig.expressions, sig_base, None, &mut literals);
         }
         if let Some((body_base, block)) = body {
-            self.classify_block(source, block, body_base, &mut literals);
-            self.expressions(source, &block.expressions, body_base, &mut literals);
+            self.classify_inlined_block(source, block, body_base, 0, &mut literals)?;
         }
         self.drain_literals(source, &mut literals)?;
         self.promote_anonymous_fields(region_span[0] as usize..region_span[1] as usize);
         self.sort_aux();
+        Ok(())
+    }
+
+    fn classify_inlined_block(
+        &mut self,
+        source: &str,
+        block: &BlockTree,
+        base: usize,
+        base_depth: usize,
+        literals: &mut Vec<(Range<usize>, Range<usize>, usize)>,
+    ) -> Result<(), (i32, String)> {
+        self.classify_block(source, block, base, literals);
+        let old = literals.len();
+        self.expressions(
+            source,
+            &block.expressions,
+            base,
+            block.closures_inlined().then_some(block),
+            literals,
+        );
+        for literal in &mut literals[old..] {
+            literal.2 = base_depth;
+        }
+        if block.closures_inlined() {
+            for closure in block.closures() {
+                let sig_r =
+                    base + closure.signature_span().start..base + closure.signature_span().end;
+                let body_r = base + closure.body_span().start..base + closure.body_span().end;
+                let depth = base_depth + closure.depth() as usize;
+                if closure.body().is_some() {
+                    if depth >= 128 {
+                        return Err((
+                            crate::error::REQUEST_FAILED,
+                            "source query exceeds 128 nested function scopes".into(),
+                        ));
+                    }
+                    self.classify_header(source, closure.signature(), sig_r.start, literals);
+                } else if !literals.iter().any(|(_, existing, _)| *existing == body_r) {
+                    literals.push((sig_r, body_r, depth));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -273,13 +314,8 @@ impl TokenLayout {
             }
             let header = crate::syntax::parse_literal_signature(&source[signature.clone()]);
             self.classify_header(source, &header, signature.start, literals);
-            let parsed = crate::syntax::parse_block(&source[body.clone()]);
-            self.classify_block(source, &parsed, body.start, literals);
-            let old = literals.len();
-            self.expressions(source, &parsed.expressions, body.start, literals);
-            for literal in &mut literals[old..] {
-                literal.2 = depth + 1;
-            }
+            let parsed = BlockTree::parse_with_closures(&source[body.clone()]);
+            self.classify_inlined_block(source, &parsed, body.start, depth + 1, literals)?;
         }
         if self.literal_limit {
             return Err((
@@ -535,6 +571,7 @@ impl TokenLayout {
         source: &str,
         expressions: &[Expr],
         base: usize,
+        inlined_block: Option<&BlockTree>,
         literals: &mut Vec<(Range<usize>, Range<usize>, usize)>,
     ) {
         for expression in expressions {
@@ -565,6 +602,11 @@ impl TokenLayout {
                     self.mark(base + field.start..base + field.end, role);
                 }
                 ExprKind::FunctionLiteral { signature, body } => {
+                    if inlined_block
+                        .is_some_and(|block| block.closure_at(signature, body).is_some())
+                    {
+                        continue;
+                    }
                     let literal = (
                         base + signature.start..base + signature.end,
                         base + body.start..base + body.end,
@@ -703,7 +745,7 @@ impl TokenLayout {
             self.aggregate_names(span.clone());
             self.types(&parsed.references, span.start);
             self.aggregate_embedded(source, &parsed, span.start);
-            self.expressions(source, &parsed.expressions, span.start, literals);
+            self.expressions(source, &parsed.expressions, span.start, None, literals);
             self.signature_names(&parsed.signature_names, span.start);
         }
     }

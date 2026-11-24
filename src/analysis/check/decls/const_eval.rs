@@ -106,6 +106,8 @@ impl<'a> DeclResolver<'a> {
             type_references: Vec::new(),
             type_parameters: Vec::new(),
             delimiters: Vec::new(),
+            closures: Vec::new(),
+            closures_inlined: false,
         };
         let end = u32::try_from(expr_text.len()).unwrap_or(u32::MAX);
         depth_guard.with_projection(false, |arena| {

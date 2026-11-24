@@ -16,9 +16,20 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         let abs_sig = self.abs_range(signature);
         let abs_body = self.abs_range(body);
         let sig_slice = self.source.get(abs_sig.clone()).unwrap_or("");
-        let parsed_sig = syntax::parse_literal_signature(sig_slice);
+        let inlined = self
+            .body
+            .closure_at(signature, body)
+            .filter(|closure| closure.body().is_some());
+        let owned_sig;
+        let parsed_sig = match inlined {
+            Some(closure) => closure.signature(),
+            None => {
+                owned_sig = syntax::parse_literal_signature(sig_slice);
+                &owned_sig
+            }
+        };
 
-        let refs_valid = self.sig_all_refs_valid(sig_slice, abs_sig.start, &parsed_sig);
+        let refs_valid = self.sig_all_refs_valid(sig_slice, abs_sig.start, parsed_sig);
         let (_, env) = self.visible_type_env(abs_sig.start);
         let env_pairs: Vec<(&str, TypeId)> = env.iter().map(|(n, t)| (n.as_str(), *t)).collect();
         let sig_ty = if refs_valid {
@@ -27,7 +38,7 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                     self.file,
                     sig_slice,
                     Some(self.file_offset(abs_sig.start)),
-                    &parsed_sig,
+                    parsed_sig,
                     &env_pairs,
                     0,
                 )
@@ -37,23 +48,45 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         };
 
         if self.closure_scope_present(abs_sig.start as u32, abs_body.end as u32) {
-            let body_slice = self.source.get(abs_body.clone()).unwrap_or("");
-            let child_tree = syntax::parse_block(body_slice);
             let child_env = self.env.clone();
-            let mut child = RegionChecker::with_env(
-                self.arena,
-                self.decls,
-                self.file,
-                self.source,
-                abs_body.start,
-                &child_tree,
-                self.region,
-                self.iota,
-                self.cursor_offset,
-                child_env,
-            );
-            child.populate_closure_signature(sig_slice, abs_sig.start, &parsed_sig);
-            child.check_body();
+            if let Some(closure) = inlined
+                && let Some(body_root) = closure.body()
+            {
+                let mut child = RegionChecker::with_env(
+                    self.arena,
+                    self.decls,
+                    self.file,
+                    self.source,
+                    self.body_base,
+                    self.body,
+                    self.region,
+                    self.iota,
+                    self.cursor_offset,
+                    child_env,
+                );
+                child.region.uses_complete &=
+                    !closure.has_body_diagnostics() && self.cursor_offset.is_none();
+                child.populate_closure_signature(sig_slice, abs_sig.start, parsed_sig);
+                child.check_stmt(body_root);
+                child.flush_untyped();
+            } else {
+                let body_slice = self.source.get(abs_body.clone()).unwrap_or("");
+                let child_tree = syntax::parse_block(body_slice);
+                let mut child = RegionChecker::with_env(
+                    self.arena,
+                    self.decls,
+                    self.file,
+                    self.source,
+                    abs_body.start,
+                    &child_tree,
+                    self.region,
+                    self.iota,
+                    self.cursor_offset,
+                    child_env,
+                );
+                child.populate_closure_signature(sig_slice, abs_sig.start, parsed_sig);
+                child.check_body();
+            }
         } else {
             self.region.uses_complete = false;
         }

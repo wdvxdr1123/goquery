@@ -34,7 +34,7 @@ impl<'a> Semantics<'a> {
             return Some(Arc::clone(&body.tree));
         }
         self.parsed_body = None;
-        let tree = Arc::new(crate::syntax::parse_block(source.get(span.clone())?));
+        let tree = Arc::new(BlockTree::parse_with_closures(source.get(span.clone())?));
         self.parsed_body = Some(ParsedBody {
             file,
             span,
@@ -53,8 +53,7 @@ impl<'a> Semantics<'a> {
         let Some(file) = self.intern_file(file) else {
             return Ok(None);
         };
-        let mut active_body = None;
-        let mut literal = if let Some((start, body)) =
+        if let Some((start, body)) =
             function.filter(|(_, body)| contains_cursor(source, body, offset))
         {
             let body_offset = body.start.checked_sub(start).ok_or((
@@ -70,71 +69,131 @@ impl<'a> Semantics<'a> {
             let Some(parsed) = self.shared_body(file, source, body.clone()) else {
                 return Ok(None);
             };
-            let literal = enclosing_literal(source, &parsed.expressions, body.start, offset);
-            active_body = Some(CursorBody {
-                base: body.start,
-                tree: parsed,
-            });
-            literal
-        } else {
-            let mut tokens = Lexer::new(source).peekable();
-            let mut found = None;
-            let mut skip_until = 0;
-            while let Some(token) = tokens.next() {
-                if token.span.start >= offset {
+            return resolve_cursor_body(source, body.start, parsed, offset, 0);
+        }
+
+        let mut tokens = Lexer::new(source).peekable();
+        let mut found = None;
+        let mut skip_until = 0;
+        while let Some(token) = tokens.next() {
+            if token.span.start >= offset {
+                break;
+            }
+            if token.span.start < skip_until {
+                continue;
+            }
+            if token.kind == TokenKind::Func
+                && tokens
+                    .peek()
+                    .is_some_and(|next| next.kind == TokenKind::LParen)
+            {
+                let parsed = crate::syntax::parse_expression(&source[token.span.start..]);
+                found = enclosing_literal(source, &parsed.nodes, token.span.start, offset);
+                if found.is_some() {
                     break;
                 }
-                if token.span.start < skip_until {
+                for expression in &parsed.nodes {
+                    if let ExprKind::FunctionLiteral { body, .. } = &expression.kind {
+                        skip_until = skip_until.max(token.span.start + body.end);
+                    }
+                }
+            }
+        }
+        let Some((signature, body)) = found else {
+            return Ok(None);
+        };
+        let body_offset = body.start - signature.start;
+        if body_offset > crate::analysis::engine::budget::MAX_BYTES || body.len() > MAX_BODY_BYTES {
+            return Ok(None);
+        }
+        let Some(text) = source.get(body.clone()) else {
+            return Ok(None);
+        };
+        let parsed = Arc::new(BlockTree::parse_with_closures(text));
+        resolve_cursor_body(source, body.start, parsed, offset, 1)
+    }
+}
+
+fn resolve_cursor_body(
+    source: &str,
+    mut base: usize,
+    mut tree: Arc<BlockTree>,
+    offset: usize,
+    mut depth: usize,
+) -> Result<Option<CursorBody>, (i32, String)> {
+    loop {
+        if tree.closures_inlined() {
+            let mut innermost = None;
+            for closure in tree.closures() {
+                let sig_start = base + closure.signature_span().start;
+                let body_start = base + closure.body_span().start;
+                let body_end = base + closure.body_span().end;
+                let abs_body = body_start..body_end;
+                if !contains_cursor(source, &abs_body, offset) {
                     continue;
                 }
-                if token.kind == TokenKind::Func
-                    && tokens
-                        .peek()
-                        .is_some_and(|next| next.kind == TokenKind::LParen)
+                if body_start.saturating_sub(sig_start) > crate::analysis::engine::budget::MAX_BYTES
+                    || abs_body.len() > MAX_BODY_BYTES
                 {
-                    let parsed = crate::syntax::parse_expression(&source[token.span.start..]);
-                    found = enclosing_literal(source, &parsed.nodes, token.span.start, offset);
-                    if found.is_some() {
-                        break;
-                    }
-                    for expression in &parsed.nodes {
-                        if let ExprKind::FunctionLiteral { body, .. } = &expression.kind {
-                            skip_until = skip_until.max(token.span.start + body.end);
-                        }
-                    }
+                    return Ok(None);
                 }
+                innermost = Some(closure);
             }
-            found
-        };
-        for _ in 0..128 {
-            let Some((signature, body)) = literal else {
-                return Ok(active_body);
+            let Some(closure) = innermost else {
+                return Ok(Some(CursorBody { base, tree }));
             };
-            drop(active_body.take());
-            let body_offset = body.start - signature.start;
-            if body_offset > crate::analysis::engine::budget::MAX_BYTES
-                || body.len() > MAX_BODY_BYTES
-            {
-                return Ok(None);
+            let next_depth = depth + closure.depth() as usize + 1;
+            if next_depth > 128 {
+                return Err((
+                    crate::error::REQUEST_FAILED,
+                    "cursor query exceeds 128 nested function scopes".into(),
+                ));
             }
-            let Some(text) = source.get(body.clone()) else {
+            let body_start = base + closure.body_span().start;
+            let body_end = base + closure.body_span().end;
+            if closure.body().is_some() {
+                if !closure.has_body_diagnostics() {
+                    return Ok(Some(CursorBody { base, tree }));
+                }
+                // Malformed closures keep their diagnostics separate from the
+                // enclosing `BlockTree`; parse only this closure so completion
+                // type-position recovery sees its diagnostics directly.
+                let Some(text) = source.get(body_start..body_end) else {
+                    return Ok(None);
+                };
+                return Ok(Some(CursorBody {
+                    base: body_start,
+                    tree: Arc::new(crate::syntax::parse_block(text)),
+                }));
+            }
+            let Some(text) = source.get(body_start..body_end) else {
                 return Ok(None);
             };
-            let parsed = Arc::new(crate::syntax::parse_block(text));
-            literal = enclosing_literal(source, &parsed.expressions, body.start, offset);
-            active_body = Some(CursorBody {
-                base: body.start,
-                tree: parsed,
-            });
+            base = body_start;
+            depth = next_depth;
+            tree = Arc::new(BlockTree::parse_with_closures(text));
+            continue;
         }
-        if literal.is_none() {
-            Ok(active_body)
-        } else {
-            Err((
+        let Some((signature, body)) = enclosing_literal(source, &tree.expressions, base, offset)
+        else {
+            return Ok(Some(CursorBody { base, tree }));
+        };
+        if depth >= 128 {
+            return Err((
                 crate::error::REQUEST_FAILED,
                 "cursor query exceeds 128 nested function scopes".into(),
-            ))
+            ));
         }
+        let body_offset = body.start - signature.start;
+        if body_offset > crate::analysis::engine::budget::MAX_BYTES || body.len() > MAX_BODY_BYTES {
+            return Ok(None);
+        }
+        let Some(text) = source.get(body.clone()) else {
+            return Ok(None);
+        };
+        base = body.start;
+        depth += 1;
+        tree = Arc::new(BlockTree::parse_with_closures(text));
     }
 }
 

@@ -15,7 +15,7 @@ use crate::analysis::sema::{
     SymbolOrigin, VarKind, WriteKind,
 };
 use crate::index::IndexedFile;
-use crate::syntax::{BlockTree, ExprId, ExprKind, Lexer, Parameter, StmtKind, TokenKind};
+use crate::syntax::{BlockTree, ExprId, ExprKind, Lexer, Parameter, StmtId, StmtKind, TokenKind};
 use crate::text::SourceMap;
 use crate::workspace::Workspace;
 pub(crate) use format::collect_region_format_directives;
@@ -188,13 +188,34 @@ impl<'a> Context<'a> {
 
         // Phase 1: check only the cursor's enclosing region so local/singleton
         // targets can return immediately and qualified/method targets can prune
-        // unrelated regions in Phase 2.
+        // unrelated regions in Phase 2. Collect printf/format calls from this
+        // same view when the file contains `%` or `\` so we never re-check the
+        // cursor region a second time.
+        let need_printf = source.contains('%') || source.contains('\\');
+        let phase1_mask = if need_printf {
+            HIGHLIGHT_MASK.union(RecordMask::CALLS)
+        } else {
+            HIGHLIGHT_MASK
+        };
+        let mut printf_calls = Vec::new();
         sema.visit_matching_file_regions(
             interned_file,
             source,
-            HIGHLIGHT_MASK,
+            phase1_mask,
             in_cursor_region,
-            |view| visit_region(view, &mut candidates, &mut collector, &mut aborted),
+            |view| {
+                visit_region(view, &mut candidates, &mut collector, &mut aborted);
+                if need_printf && !aborted && !collector.exhausted {
+                    format::collect_cursor_calls(
+                        workspace,
+                        interned_file,
+                        source,
+                        view,
+                        offset,
+                        &mut printf_calls,
+                    );
+                }
+            },
         )?;
         crate::error::check_cancelled(cancellation)?;
         if aborted || collector.exhausted {
@@ -251,7 +272,6 @@ impl<'a> Context<'a> {
         }
 
         let mut rows: Vec<(Range<usize>, HighlightKind)> = Vec::new();
-        let printf_calls = format::calls_at(workspace, sema, file, source, offset);
         printf_rows(&printf_calls, source, offset, &mut rows);
         control_flow_rows(&functions, offset, &mut rows);
         if let Target::Package {
@@ -770,11 +790,116 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
             },
             returns: Vec::new(),
         };
-        self.walk_block(tree, body_base, collect_returns, &mut facts, slice);
-        self.collect_literals_in(tree, body_base, offset, slice);
+        self.walk_block(
+            tree,
+            tree.root(),
+            body_base,
+            collect_returns,
+            &mut facts,
+            slice,
+        );
+        if tree.closures_inlined() {
+            self.visit_inlined_closures(tree, body_base, offset, slice);
+        } else {
+            self.collect_literals_in(tree, body_base, offset, slice);
+        }
         if collect_returns {
             self.functions.push(facts);
         }
+    }
+
+    fn visit_inlined_closures(
+        &mut self,
+        tree: &BlockTree,
+        base: usize,
+        offset: usize,
+        slice: &mut [Candidate<'_>],
+    ) {
+        let mut skip_until = 0usize;
+        let mut collected = Vec::new();
+        for closure in tree.closures() {
+            if self.exhausted {
+                break;
+            }
+            if closure.signature_span().start < skip_until {
+                continue;
+            }
+            let sig_r = base + closure.signature_span().start..base + closure.signature_span().end;
+            let body_r = base + closure.body_span().start..base + closure.body_span().end;
+            let lo = slice.partition_point(|c| c.span.start < sig_r.start);
+            let hi = slice.partition_point(|c| c.span.end <= body_r.end);
+            if !(lo < hi || sig_r.contains(&offset) || body_r.contains(&offset)) {
+                skip_until = skip_until.max(closure.body_span().end);
+                continue;
+            }
+            if body_r.len() > crate::analysis::budget::MAX_BODY_BYTES {
+                self.exhausted = true;
+                break;
+            }
+            if self.functions.len() + collected.len() >= MAX_FUNCTIONS {
+                self.exhausted = true;
+                break;
+            }
+            let nested = closure.depth() as usize + 1;
+            if nested > MAX_NESTED_SCOPES {
+                self.exhausted = true;
+                break;
+            }
+            let Some(body_root) = closure.body() else {
+                let saved_nested = self.nested;
+                self.nested = closure.depth() as usize;
+                self.visit_literal(sig_r, body_r, offset, &mut slice[lo..hi]);
+                self.nested = saved_nested;
+                skip_until = skip_until.max(closure.body_span().end);
+                continue;
+            };
+            if closure.has_body_diagnostics() {
+                skip_until = skip_until.max(closure.body_span().end);
+                continue;
+            }
+            let sub_slice = &mut slice[lo..hi];
+            let collect_returns = sig_r.contains(&offset) || body_r.contains(&offset);
+            let mut results = Vec::new();
+            let parsed = closure.signature();
+            if parsed.diagnostics.is_empty() {
+                if !sub_slice.is_empty() {
+                    for param in parsed.parameters.iter().chain(&parsed.results) {
+                        if let Some(name) = &param.name {
+                            let span = sig_r.start + name.start..sig_r.start + name.end;
+                            if let Ok(idx) =
+                                sub_slice.binary_search_by_key(&span.start, |c| c.span.start)
+                                && sub_slice[idx].span == span
+                            {
+                                sub_slice[idx].in_sig_name = true;
+                            }
+                        }
+                    }
+                }
+                if collect_returns {
+                    results = result_fields(&parsed.results, sig_r.start);
+                }
+            }
+            let mut facts = FunctionFacts {
+                body: body_r,
+                header: sig_r,
+                results,
+                returns: Vec::new(),
+            };
+            self.walk_block(
+                tree,
+                body_root,
+                base,
+                collect_returns,
+                &mut facts,
+                sub_slice,
+            );
+            if collect_returns {
+                collected.push(facts);
+            }
+        }
+        // Push inner closures before outer closures so `control_flow_rows`
+        // matches the innermost enclosing signature/body first.
+        self.functions.extend(collected.into_iter().rev());
     }
 
     fn visit_literal(
@@ -838,7 +963,14 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
             results,
             returns: Vec::new(),
         };
-        self.walk_block(&tree, body_range.start, collect_returns, &mut facts, slice);
+        self.walk_block(
+            &tree,
+            tree.root(),
+            body_range.start,
+            collect_returns,
+            &mut facts,
+            slice,
+        );
         self.collect_literals_in(&tree, body_range.start, offset, slice);
         if collect_returns {
             self.functions.push(facts);
@@ -869,12 +1001,13 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
     fn walk_block(
         &mut self,
         tree: &BlockTree,
+        root: StmtId,
         base: usize,
         collect_returns: bool,
         facts: &mut FunctionFacts,
         slice: &mut [Candidate<'_>],
     ) {
-        let mut pending = vec![tree.root];
+        let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if self.exhausted {
                 return;

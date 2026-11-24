@@ -41,7 +41,7 @@ pub fn parse_declaration(source: &str) -> BlockTree {
             span,
         )
     };
-    body.finish(root, "unexpected token after declaration")
+    body.finish_with_closures(root, "unexpected token after declaration")
 }
 
 /// Parses a single declaration specification without its leading `var`, `const`, or `type` keyword.
@@ -53,7 +53,7 @@ pub fn parse_decl_spec(source: &str, kind: DeclSpecKind) -> BlockTree {
         DeclSpecKind::Type => TokenKind::Type,
     };
     let root = body.declaration_spec(keyword_kind, 0..0);
-    body.finish(root, "unexpected token after declaration")
+    body.finish_with_closures(root, "unexpected token after declaration")
 }
 
 impl BodyParser<'_> {

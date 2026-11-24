@@ -25,6 +25,80 @@ pub(super) fn calls_at(
     calls(workspace, sema, file, source, offset, scan)
 }
 
+/// Collects printf-like calls enclosing `cursor` from an already-checked region view,
+/// avoiding a second lex and semantic check of the cursor region.
+pub(super) fn collect_cursor_calls<'a>(
+    workspace: &Workspace,
+    file: &Path,
+    source: &str,
+    view: &mut RegionView<'_, 'a>,
+    cursor: usize,
+    out: &mut Vec<PrintfCall>,
+) {
+    let mut candidates = 0usize;
+    for call in view.calls() {
+        if candidates >= MAX_PRINTF_CALLS {
+            break;
+        }
+        if call.is_conversion || call.arg_spans.is_empty() {
+            continue;
+        }
+        let span = call.span[0] as usize..call.span[1] as usize;
+        if !(span.start <= cursor && cursor < span.end) {
+            continue;
+        }
+        if call.open_paren != 0 && cursor < call.open_paren as usize {
+            continue;
+        }
+        if !call.arg_spans.iter().any(|&[start, end]| {
+            source
+                .get(start as usize..end as usize)
+                .is_some_and(|text| {
+                    (text.contains('%') || text.contains('\\'))
+                        && is_single_string_literal(text)
+                        && syntax::decode_string_literal(text.trim())
+                            .is_some_and(|bytes| bytes.contains(&b'%'))
+                })
+        }) {
+            continue;
+        }
+        candidates += 1;
+        let Some(format_index) = call_format_parameter(
+            workspace,
+            file,
+            source,
+            view,
+            call.callee_obj,
+            call.signature,
+        ) else {
+            continue;
+        };
+        let Some(&fmt_span) = call.arg_spans.get(format_index) else {
+            continue;
+        };
+        let format_span = fmt_span[0] as usize..fmt_span[1] as usize;
+        let Some(fmt_text) = source.get(format_span.clone()) else {
+            continue;
+        };
+        if !is_single_string_literal(fmt_text) {
+            continue;
+        }
+        if super::format_literal_directives(source, format_span.clone()).is_empty() {
+            continue;
+        }
+        out.push(PrintfCall {
+            span,
+            arguments: call
+                .arg_spans
+                .iter()
+                .map(|s| s[0] as usize..s[1] as usize)
+                .collect(),
+            format_span,
+            format_index,
+        });
+    }
+}
+
 fn calls(
     workspace: &Workspace,
     sema: &mut Semantics<'_>,

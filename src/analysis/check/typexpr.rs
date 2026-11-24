@@ -404,6 +404,8 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 type_references: Vec::new(),
                 type_parameters: Vec::new(),
                 delimiters: Vec::new(),
+                closures: Vec::new(),
+                closures_inlined: false,
             };
             let roots: Vec<_> = is_child
                 .iter()

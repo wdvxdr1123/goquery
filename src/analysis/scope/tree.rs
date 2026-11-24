@@ -605,14 +605,25 @@ impl TreeBuilder<'_> {
         body: &BlockTree,
         depth: usize,
     ) {
-        if let Some(root) = body.statement(body.root())
+        self.walk_block_root(fn_scope, base, body, body.root(), depth);
+    }
+
+    fn walk_block_root(
+        &mut self,
+        fn_scope: ScopeId,
+        base: usize,
+        body: &BlockTree,
+        root_id: StmtId,
+        depth: usize,
+    ) {
+        if let Some(root) = body.statement(root_id)
             && let StmtKind::Block { statements } = &root.kind
         {
             for &child in statements {
                 self.walk_statement(fn_scope, base, body, child, 0, depth);
             }
         } else {
-            self.walk_statement(fn_scope, base, body, body.root(), 0, depth);
+            self.walk_statement(fn_scope, base, body, root_id, 0, depth);
         }
     }
 
@@ -1127,7 +1138,7 @@ impl TreeBuilder<'_> {
         let Some(expr) = body.expression(expr_id) else {
             return;
         };
-        self.walk_expr_node(scope, base, body, expr, depth);
+        self.walk_expr_node(scope, base, body, expr_id, expr, depth);
     }
 
     fn walk_expr_node(
@@ -1135,6 +1146,7 @@ impl TreeBuilder<'_> {
         scope: ScopeId,
         base: usize,
         body: &BlockTree,
+        expr_id: ExprId,
         expr: &Expr,
         depth: usize,
     ) {
@@ -1160,29 +1172,53 @@ impl TreeBuilder<'_> {
                     && self
                         .cursor_offset
                         .is_none_or(|cursor| sig_start <= cursor && cursor <= body_end)
-                    && let Some(sig_text) = self.source.get(sig_start..sig_end)
-                    && let Some(body_text) = self.source.get(body_start..body_end)
                 {
-                    let parsed_sig = crate::syntax::parse_literal_signature(sig_text);
-                    let parsed_body = crate::syntax::parse_block(body_text);
-                    self.tree.complete &=
-                        parsed_sig.diagnostics().is_empty() && parsed_body.diagnostics().is_empty();
-                    if let Some(lit_scope) = self.tree.push_scope(
-                        Some(scope),
-                        ScopeKind::FuncSignature,
-                        [
-                            u32::try_from(sig_start).unwrap_or(0),
-                            u32::try_from(body_end).unwrap_or(0),
-                        ],
-                    ) {
-                        self.tree.populate_signature(
-                            self.source,
-                            lit_scope,
-                            sig_start,
-                            body_start,
-                            &parsed_sig,
-                        );
-                        self.walk_function_body(lit_scope, body_start, &parsed_body, depth + 1);
+                    if let Some(closure) = body.closure_for(expr_id)
+                        && let Some(closure_root) = closure.body()
+                    {
+                        self.tree.complete &= closure.signature().diagnostics().is_empty()
+                            && !closure.has_body_diagnostics();
+                        if let Some(lit_scope) = self.tree.push_scope(
+                            Some(scope),
+                            ScopeKind::FuncSignature,
+                            [
+                                u32::try_from(sig_start).unwrap_or(0),
+                                u32::try_from(body_end).unwrap_or(0),
+                            ],
+                        ) {
+                            self.tree.populate_signature(
+                                self.source,
+                                lit_scope,
+                                sig_start,
+                                body_start,
+                                closure.signature(),
+                            );
+                            self.walk_block_root(lit_scope, base, body, closure_root, depth + 1);
+                        }
+                    } else if let Some(sig_text) = self.source.get(sig_start..sig_end)
+                        && let Some(body_text) = self.source.get(body_start..body_end)
+                    {
+                        let parsed_sig = crate::syntax::parse_literal_signature(sig_text);
+                        let parsed_body = crate::syntax::parse_block(body_text);
+                        self.tree.complete &= parsed_sig.diagnostics().is_empty()
+                            && parsed_body.diagnostics().is_empty();
+                        if let Some(lit_scope) = self.tree.push_scope(
+                            Some(scope),
+                            ScopeKind::FuncSignature,
+                            [
+                                u32::try_from(sig_start).unwrap_or(0),
+                                u32::try_from(body_end).unwrap_or(0),
+                            ],
+                        ) {
+                            self.tree.populate_signature(
+                                self.source,
+                                lit_scope,
+                                sig_start,
+                                body_start,
+                                &parsed_sig,
+                            );
+                            self.walk_function_body(lit_scope, body_start, &parsed_body, depth + 1);
+                        }
                     }
                 }
             }

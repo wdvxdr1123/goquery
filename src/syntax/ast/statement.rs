@@ -1,5 +1,5 @@
-use crate::syntax::ast::expression::{Diagnostic, Expr, ExprId};
-use crate::syntax::ast::signature::Parameter;
+use crate::syntax::ast::expression::{Diagnostic, Expr, ExprId, ExprKind};
+use crate::syntax::ast::signature::{Parameter, Signature};
 use crate::syntax::ast::types::TypeReference;
 use crate::syntax::token::TokenKind;
 use std::ops::Range;
@@ -130,6 +130,10 @@ pub struct BlockTree {
     pub(crate) type_parameters: Vec<LocalTypeParameters>,
     /// Delimiter offsets, sorted by statement ID. Most statements need no entry.
     pub(crate) delimiters: Vec<(StmtId, usize)>,
+    /// Pre-parsed nested function literals, sorted by `(signature_span.start, body_span.end)`.
+    pub(crate) closures: Vec<ClosureNode>,
+    /// Whether nested function literals were inlined during parsing.
+    pub(crate) closures_inlined: bool,
 }
 
 impl BlockTree {
@@ -154,6 +158,8 @@ impl BlockTree {
             type_references: tree.type_references,
             type_parameters: Vec::new(),
             delimiters: Vec::new(),
+            closures: Vec::new(),
+            closures_inlined: false,
         }
     }
 
@@ -234,6 +240,82 @@ impl BlockTree {
 
     pub fn type_parameters(&self) -> &[LocalTypeParameters] {
         &self.type_parameters
+    }
+
+    pub(crate) fn closures_inlined(&self) -> bool {
+        self.closures_inlined
+    }
+
+    pub(crate) fn closures(&self) -> &[ClosureNode] {
+        &self.closures
+    }
+
+    /// Look up an inlined function literal by its expression ID.
+    pub(crate) fn closure_for(&self, expr_id: ExprId) -> Option<&ClosureNode> {
+        let ExprKind::FunctionLiteral { signature, body } = &self.expression(expr_id)?.kind else {
+            return None;
+        };
+        self.closure_at(signature, body)
+    }
+
+    /// Look up an inlined function literal by its `BlockTree`-relative signature and body spans.
+    pub(crate) fn closure_at(
+        &self,
+        signature: &Range<usize>,
+        body: &Range<usize>,
+    ) -> Option<&ClosureNode> {
+        let index = self
+            .closures
+            .binary_search_by_key(&(signature.start, body.end), |closure| {
+                (closure.signature_span.start, closure.body_span.end)
+            })
+            .ok()?;
+        let closure = &self.closures[index];
+        (closure.signature_span == *signature && closure.body_span == *body).then_some(closure)
+    }
+}
+
+/// Pre-parsed nested function literal stored inline in its enclosing [`BlockTree`].
+#[derive(Debug)]
+pub(crate) struct ClosureNode {
+    /// Nesting depth (0 for direct closures of the root body, 1 for closures inside those, etc.).
+    pub(crate) depth: u16,
+    /// Byte span of the signature (`func(...) ...`) relative to the enclosing `BlockTree` base.
+    pub(crate) signature_span: Range<usize>,
+    /// Byte span of the body (`{ ... }`) relative to the enclosing `BlockTree` base.
+    pub(crate) body_span: Range<usize>,
+    /// Parsed literal signature with spans relative to `signature_span.start`.
+    pub(crate) signature: Signature,
+    /// Root `StmtId` of the closure's body block in the enclosing `BlockTree::statements`,
+    /// or `None` if skipped due to depth, size, or node budgets.
+    pub(crate) body: Option<StmtId>,
+    /// Whether parsing this closure's body produced any syntax diagnostics.
+    pub(crate) has_body_diagnostics: bool,
+}
+
+impl ClosureNode {
+    pub(crate) fn depth(&self) -> u16 {
+        self.depth
+    }
+
+    pub(crate) fn signature_span(&self) -> &Range<usize> {
+        &self.signature_span
+    }
+
+    pub(crate) fn body_span(&self) -> &Range<usize> {
+        &self.body_span
+    }
+
+    pub(crate) fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    pub(crate) fn body(&self) -> Option<StmtId> {
+        self.body
+    }
+
+    pub(crate) fn has_body_diagnostics(&self) -> bool {
+        self.has_body_diagnostics
     }
 }
 
