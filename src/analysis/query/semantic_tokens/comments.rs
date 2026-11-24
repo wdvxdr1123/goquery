@@ -19,31 +19,34 @@ use super::SemanticTokenKind;
 
 const COMMENT: SemanticTokenKind = SemanticTokenKind::Comment;
 
-pub(super) fn split<'a>(
+pub(super) fn emit<'a>(
     source: &str,
-    span: &Range<usize>,
+    span: Range<usize>,
     mut resolve_link: impl FnMut(&str) -> Vec<DocLinkTarget<'a>>,
-) -> Vec<(Range<usize>, SemanticTokenKind, u64)> {
+    mut push: impl FnMut(Range<usize>, SemanticTokenKind, u64),
+) {
     let text = &source[span.clone()];
     // A known `//go:directive` highlights the directive name as a namespace.
-    if let Some(tokens) = godirective(text, span.start) {
-        return tokens;
+    if emit_godirective(text, span.start, &mut push) {
+        return;
     }
     // Plain comments without bracket references keep a single token.
     if !text.contains('[') {
-        return vec![(span.clone(), COMMENT, 0)];
+        push(span, COMMENT, 0);
+        return;
     }
-    let mut tokens = Vec::new();
+    let mut emitted = false;
     let mut offset = span.start;
     for line in text.split('\n') {
         let line_end = offset + line.len();
-        split_line(line, offset, line_end, &mut resolve_link, &mut tokens);
+        split_line(line, offset, line_end, &mut resolve_link, &mut |s, k, m| {
+            emitted = true;
+            push(s, k, m);
+        });
         offset = line_end + 1;
     }
-    if tokens.is_empty() {
-        vec![(span.clone(), COMMENT, 0)]
-    } else {
-        tokens
+    if !emitted {
+        push(span, COMMENT, 0);
     }
 }
 
@@ -60,28 +63,34 @@ const GODIRECTIVES: [&str; 9] = [
     "embed",
 ];
 
-fn godirective(text: &str, start: usize) -> Option<Vec<(Range<usize>, SemanticTokenKind, u64)>> {
-    let rest = text.strip_prefix("//go:")?;
+fn emit_godirective(
+    text: &str,
+    start: usize,
+    push: &mut impl FnMut(Range<usize>, SemanticTokenKind, u64),
+) -> bool {
+    let Some(rest) = text.strip_prefix("//go:") else {
+        return false;
+    };
     let directive = rest.split(' ').next().unwrap_or(rest);
     if !GODIRECTIVES.contains(&directive) {
-        return None;
+        return false;
     }
     // `//go:directive`: the leading `//` stays comment, `go:directive` is a
     // namespace token, and the remaining arguments are comment text.
     let namespace_start = start + 2;
     let namespace_end = namespace_start + 3 + directive.len();
-    let mut tokens = vec![(start..namespace_start, COMMENT, 0)];
-    tokens.push((
+    push(start..namespace_start, COMMENT, 0);
+    push(
         namespace_start..namespace_end,
         SemanticTokenKind::Namespace,
         0,
-    ));
+    );
     if text.as_bytes().get(namespace_end - start) == Some(&b' ')
         && namespace_end < start + text.len()
     {
-        tokens.push((namespace_end + 1..start + text.len(), COMMENT, 0));
+        push(namespace_end + 1..start + text.len(), COMMENT, 0);
     }
-    Some(tokens)
+    true
 }
 
 fn split_line<'a>(
@@ -89,7 +98,7 @@ fn split_line<'a>(
     base: usize,
     line_end: usize,
     resolve_link: &mut impl FnMut(&str) -> Vec<DocLinkTarget<'a>>,
-    tokens: &mut Vec<(Range<usize>, SemanticTokenKind, u64)>,
+    push: &mut impl FnMut(Range<usize>, SemanticTokenKind, u64),
 ) {
     let bytes = line.as_bytes();
     let mut last = 0usize;
@@ -103,46 +112,40 @@ fn split_line<'a>(
             index += 1;
             continue;
         };
-        let name = &line[name_start..name_end];
-        let targets = resolve_link(name);
-        let Some(objects) = targets
-            .into_iter()
-            .map(|target| {
-                let (kind, modifiers) = match target.kind {
-                    DocLinkKind::Namespace => (SemanticTokenKind::Namespace, 0),
-                    DocLinkKind::Symbol(sym) => style(sym),
-                    DocLinkKind::Member(member) => member_style(member)?,
-                };
-                Some(Found {
-                    name: target.name,
-                    kind,
-                    modifiers,
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
+        let targets = resolve_link(&line[name_start..name_end]);
+        if targets.is_empty() || targets.len() > 3 {
             index += 1;
             continue;
-        };
-        if objects.is_empty() {
+        }
+        let mut objects = [(0usize, COMMENT, 0u64); 3];
+        let mut count = 0usize;
+        let mut ok = true;
+        for target in targets {
+            let Some((kind, modifiers)) = (match target.kind {
+                DocLinkKind::Namespace => Some((SemanticTokenKind::Namespace, 0)),
+                DocLinkKind::Symbol(sym) => Some(style(sym)),
+                DocLinkKind::Member(member) => member_style(member),
+            }) else {
+                ok = false;
+                break;
+            };
+            objects[count] = (target.name.len(), kind, modifiers);
+            count += 1;
+        }
+        if !ok {
             index += 1;
             continue;
         }
         if last < name_start {
-            tokens.push((base + last..base + name_start, COMMENT, 0));
+            push(base + last..base + name_start, COMMENT, 0);
         }
         let mut cursor = name_start;
-        for (position, object) in objects.iter().enumerate() {
+        for (position, &(length, kind, modifiers)) in objects[..count].iter().enumerate() {
             if position > 0 {
-                tokens.push((base + cursor..base + cursor + 1, COMMENT, 0));
+                push(base + cursor..base + cursor + 1, COMMENT, 0);
                 cursor += 1;
             }
-            let length = object.name.len();
-            tokens.push((
-                base + cursor..base + cursor + length,
-                object.kind,
-                object.modifiers,
-            ));
+            push(base + cursor..base + cursor + length, kind, modifiers);
             cursor += length;
         }
         // gopls resumes the trailing comment at the end of the link name, so
@@ -151,7 +154,7 @@ fn split_line<'a>(
         index = name_end;
     }
     if last < line.len() {
-        tokens.push((base + last..line_end, COMMENT, 0));
+        push(base + last..line_end, COMMENT, 0);
     }
 }
 
@@ -183,12 +186,6 @@ fn link_name(bytes: &[u8], bracket: usize) -> Option<(usize, usize)> {
         break;
     }
     (bytes.get(index) == Some(&b']')).then_some((start, index))
-}
-
-struct Found {
-    name: String,
-    kind: SemanticTokenKind,
-    modifiers: u64,
 }
 
 fn member_style(member: SemanticObject<'_>) -> Option<(SemanticTokenKind, u64)> {
