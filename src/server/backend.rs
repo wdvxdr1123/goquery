@@ -228,7 +228,7 @@ impl Backend {
                         if batch.is_empty() {
                             return None;
                         }
-                        let (changed, full_rescan) = workspace.reconcile_watch_batch(batch);
+                        let (changed, dir_changed) = workspace.reconcile_watch_batch(batch);
                         let affected = if changed.is_empty() {
                             Vec::new()
                         } else {
@@ -244,7 +244,7 @@ impl Backend {
                             workspace.confirm_disk_paths(&confirm);
                             affected
                         };
-                        if full_rescan {
+                        if dir_changed {
                             workspace.refresh_file_watch(true);
                         }
                         if diagnostics_enabled && !workspace.diagnostics_on_save {

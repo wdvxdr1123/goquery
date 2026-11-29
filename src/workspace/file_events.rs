@@ -1,6 +1,6 @@
-//! Filesystem notifications carry a bounded coalesced batch of changed paths;
-//! overflows, directory structure changes and explicit rescans fall back to
-//! bounded disk reconciliation through the usual typed workspace update path.
+//! Filesystem notifications carry a bounded coalesced batch of changed file and
+//! directory paths; updates are applied strictly to the reported paths and local
+//! subtrees through the usual typed workspace update path without full rescans.
 use super::{Workspace, discovery};
 use crate::index::DiskStamp;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
@@ -13,78 +13,50 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const RECURSIVE_ROOTS: bool = cfg!(any(windows, target_os = "macos"));
-/// Maximum deduplicated event paths retained before coalescing into a bounded
-/// full rescan. Prevents burst edits from growing an unbounded path queue.
-pub(super) const MAX_PENDING_WATCH_PATHS: usize = 256;
+/// Maximum deduplicated event paths retained in one debounced watch batch.
+/// Excess paths beyond this cap are dropped with a warning rather than
+/// triggering a full-workspace scan.
+pub(super) const MAX_PENDING_WATCH_PATHS: usize = 1024;
 /// Short retention window for suppressing watcher echoes caused by editor saves.
 const RECENT_EDITOR_SAVE_TTL: Duration = Duration::from_secs(2);
 /// Maximum number of recent editor saves tracked for echo suppression.
 const MAX_RECENT_EDITOR_SAVES: usize = 128;
 
-/// Coalesced work drained from the native watcher after debounce settles.
+/// Coalesced paths drained from the native watcher after debounce settles.
 #[derive(Debug, Default)]
-pub(crate) enum WatchBatch {
-    #[default]
-    None,
-    /// Targeted file paths that can be checked without walking the workspace.
-    Paths(Vec<PathBuf>),
-    /// Requires a bounded full structural walk (startup baseline, overflow,
-    /// explicit rescan, watcher error, or directory creation/rename/removal).
-    FullRescan,
+pub(crate) struct WatchBatch {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) overflowed: bool,
 }
 
 impl WatchBatch {
     pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::None)
+        self.paths.is_empty() && !self.overflowed
     }
 }
 
 #[derive(Default)]
 struct PendingWatchEvents {
-    dirty: bool,
-    full_rescan: bool,
     paths: Vec<PathBuf>,
+    overflowed: bool,
 }
 
 impl PendingWatchEvents {
-    fn mark_full_rescan(&mut self) {
-        self.dirty = true;
-        self.full_rescan = true;
-        self.paths.clear();
-    }
-
     fn push_path(&mut self, path: PathBuf) {
-        self.dirty = true;
-        if self.full_rescan {
-            return;
-        }
         if self.paths.contains(&path) {
             return;
         }
         if self.paths.len() >= MAX_PENDING_WATCH_PATHS {
-            self.full_rescan = true;
-            self.paths.clear();
+            self.overflowed = true;
             return;
         }
         self.paths.push(path);
     }
 
     fn take(&mut self) -> WatchBatch {
-        if !self.dirty {
-            return WatchBatch::None;
-        }
-        self.dirty = false;
-        if self.full_rescan {
-            self.full_rescan = false;
-            self.paths.clear();
-            return WatchBatch::FullRescan;
-        }
         let paths = std::mem::take(&mut self.paths);
-        if paths.is_empty() {
-            WatchBatch::None
-        } else {
-            WatchBatch::Paths(paths)
-        }
+        let overflowed = std::mem::replace(&mut self.overflowed, false);
+        WatchBatch { paths, overflowed }
     }
 }
 
@@ -261,7 +233,7 @@ impl Workspace {
         self.file_watch
             .as_ref()
             .and_then(|watch| watch.pending.lock().ok().map(|mut pending| pending.take()))
-            .unwrap_or(WatchBatch::None)
+            .unwrap_or_default()
     }
 
     /// Refresh roots after module/folder changes. On platforms with per-directory
@@ -309,20 +281,11 @@ impl Workspace {
                 move |result: notify::Result<notify::Event>| match result {
                     Ok(event) => {
                         if event.need_rescan() {
-                            if let Ok(mut pending) = callback_pending.lock() {
-                                pending.mark_full_rescan();
-                            }
-                            signal.notify_one();
-                            return;
+                            eprintln!(
+                                "file watching: kernel event queue overflow; skipping full rescan"
+                            );
                         }
-                        if matches!(event.kind, EventKind::Access(_)) {
-                            return;
-                        }
-                        if event.paths.is_empty() || event.paths.len() > MAX_PENDING_WATCH_PATHS {
-                            if let Ok(mut pending) = callback_pending.lock() {
-                                pending.mark_full_rescan();
-                            }
-                            signal.notify_one();
+                        if matches!(event.kind, EventKind::Access(_)) || event.paths.is_empty() {
                             return;
                         }
                         let explicit_folder = matches!(
@@ -351,9 +314,8 @@ impl Workspace {
                                 if directory {
                                     if explicit_folder || is_structural_directory_event(&event.kind)
                                     {
-                                        pending.mark_full_rescan();
+                                        pending.push_path(ws_path);
                                         woke = true;
-                                        break;
                                     }
                                     continue;
                                 }
@@ -378,10 +340,6 @@ impl Workspace {
                         if callback_healthy.swap(false, Ordering::Relaxed) {
                             eprintln!("file watching failed; disk polling is disabled: {error}");
                         }
-                        if let Ok(mut pending) = callback_pending.lock() {
-                            pending.mark_full_rescan();
-                        }
-                        signal.notify_one();
                     }
                 },
                 notify::Config::default().with_follow_symlinks(false),
@@ -402,13 +360,7 @@ impl Workspace {
             Ok((watcher, paths))
         });
         let (watcher, paths) = match result {
-            Ok((watcher, paths)) => {
-                if let Ok(mut pending) = pending.lock() {
-                    pending.mark_full_rescan();
-                }
-                self.watch_signal.notify_one();
-                (Some(watcher), paths)
-            }
+            Ok((watcher, paths)) => (Some(watcher), paths),
             Err(error) => {
                 healthy.store(false, Ordering::Relaxed);
                 eprintln!("file watching unavailable; disk polling is disabled: {error}");

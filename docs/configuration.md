@@ -58,18 +58,22 @@ Automatic saves also send `didSave`. In Zed, set the top-level editor option
 `"autosave": "off"` to disable periodic or focus-triggered autosaves.
 `GOQUERY_DISABLE_DIAG` takes precedence over the trigger setting.
 
-File events wake a task with a bounded coalesced batch (at most 256 deduplicated
-paths before falling back to a full bounded scan) and a sliding burst debounce
-(100 ms quiet window, capped at 500 ms). Regular file edits, creations and
-deletions reconcile only the reported paths; startup, overflow, explicit rescan,
-watcher error and directory creation/rename/removal events trigger the bounded
-structural walk. A bounded cache of recent editor saves (128 entries, 2 s TTL,
-matched by disk stamp) suppresses redundant watcher echoes after `didSave` while
-still picking up external post-save edits (such as formatters).
-There is no periodic scan, request-triggered poll or polling fallback. Errors are
-logged; correct the config/system limit and restart to retry registration. Some
-network/virtual filesystems silently omit events; these require editor file events
-or editor open/change/save notifications to refresh.
+File events wake a task with a bounded coalesced batch (at most 1,024
+deduplicated paths; excess paths and kernel queue overflows are logged rather
+than triggering a full-workspace scan) and a sliding burst debounce (100 ms
+quiet window, capped at 500 ms). Manifest disk stamps are seeded during initial
+module planning, so watcher startup runs no baseline scan. Regular file edits,
+creations and deletions reconcile only the reported paths; directory creation,
+rename and removal events inspect only the affected local subtree (at most 4,096
+entries per batch) or its tracked descendants. A bounded cache of recent editor
+saves (128 entries, 2 s TTL, matched by disk stamp) suppresses redundant watcher
+echoes after `didSave` while still picking up external post-save edits (such as
+formatters).
+There is no periodic scan, request-triggered poll, full-workspace runtime rescan
+or polling fallback. Errors are logged; correct the config/system limit and
+restart to retry registration. Some network/virtual filesystems silently omit
+events; these require editor file events or editor open/change/save
+notifications to refresh.
 Windows and macOS (FSEvents) monitor roots recursively, merging overlapping roots.
 Linux and other nonrecursive backends enumerate directories, excluding ignored
 directories, and register new directories after reconciliation. The three file
@@ -87,13 +91,13 @@ or use the following initialization options to remove the application limits:
 }
 ```
 
-These options only control file-watcher registration, not indexing or disk-scan
-budgets. Removing them allows watch storage to grow with the workspace; operating
-system limits still apply. Linux limits are visible with
+These options only control file-watcher registration, not indexing or local
+subtree reconciliation budgets. Removing them allows watch storage to grow with
+the workspace; operating system limits still apply. Linux limits are visible with
 `sysctl fs.inotify.max_user_watches fs.inotify.max_user_instances fs.inotify.max_queued_events`.
-They are system settings and goquery does not change them. At most 256 pending
-event paths are retained before coalescing into a full bounded scan, and no
-closed-file source cache is retained.
+They are system settings and goquery does not change them. At most 1,024 pending
+event paths are retained per debounced batch, and no closed-file source cache is
+retained.
 Exclusion regexes match each ancestor directory prefix relative to the first
 covering workspace root; filenames are not matched. Matching is case-sensitive
 (`(?i)` overrides). Initial indexing and editor events are unchanged. Built-in
@@ -101,12 +105,12 @@ ignored directories remain ignored. On Windows/macOS recursive OS subscriptions
 still cover excluded paths, filtering after delivery. At most 128 regexes and
 65,536 UTF-8 pattern bytes are accepted, with 1 MiB compilation and lazy DFA
 budgets each. Invalid/oversized regexes fail initialization.
-Each disk scan visits at most 20,000 entries and reports at most 4,096 changed
-paths. It reuses directory-entry metadata for indexed files; indexed paths absent
-from the walk are checked separately, including deletions. Clean open buffers are
-reloaded from disk, while dirty editor buffers stay authoritative.
-Explicit rescan events (including queue overflow) trigger one bounded scan.
-New files beyond the traversal budget may remain undiscovered.
+Each watch batch walks at most 4,096 entries across affected local directory
+subtrees and reports at most 4,096 changed paths; removed/renamed directories
+prune tracked descendants directly without walking the workspace. Clean open
+buffers are reloaded from disk, while dirty editor buffers stay authoritative.
+Kernel queue overflow events are logged and do not trigger a full-workspace
+rescan.
 Retired `pollIntervalMs`, `GOQUERY_POLL_MS` and `GOQUERY_ONDEMAND_MAX_FILES` settings
 are ignored.
 

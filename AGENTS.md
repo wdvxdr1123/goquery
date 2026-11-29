@@ -93,26 +93,31 @@ as the semantic reference, for editors and AI-assisted development.
   default to `didSave` only. Live diagnostics require
   `initializationOptions.diagnostics.onSave: false`. When the client
   supplies no file events (agent/shell edits), file watching (`fileWatch`, default
-  true) wakes a task with a bounded coalesced path batch (256 deduplicated paths
-  before falling back to a full scan) and a sliding burst debounce (100 ms quiet,
-  500 ms max). Recent editor saves (128 entries, 2 s TTL, matched by disk stamp)
-  suppress redundant watcher echoes without hiding external post-save edits.
-  There is no periodic/request-triggered disk polling or polling fallback.
+  true) wakes a task with a bounded coalesced path batch (1024 deduplicated paths;
+  excess paths and kernel queue overflows are logged rather than triggering a
+  full-workspace rescan) and a sliding burst debounce (100 ms quiet, 500 ms max).
+  Manifest disk stamps are seeded during module planning, so watcher startup runs
+  no baseline scan. File events check only reported paths; directory creation,
+  rename, and removal events inspect only the affected local directory subtree
+  (4096-entry local walk cap) or tracked descendants in O(log N + K). Recent
+  editor saves (128 entries, 2 s TTL, matched by disk stamp) suppress redundant
+  watcher echoes without hiding external post-save edits. There is no periodic,
+  request-triggered, or full-workspace runtime disk scan or polling fallback.
   Registration/errors are logged; correcting config/system limits and restarting
-  retries registration. Explicit rescan/overflow events trigger one reconciliation.
-  Windows/macOS FSEvents watch merged roots recursively; other platforms discover
-  nonrecursive directory watches. Default registration budgets are 128 roots,
-  4096 directories and 20000 entries, configured by `fileWatchMaxRoots`,
-  `fileWatchMaxDirectories`, `fileWatchMaxEntries` (0 removes the application limit).
-  Directory/entry budgets apply only to nonrecursive backends; OS limits remain.
-  `fileWatchExcludeDirectories` regexes match relative directory ancestor prefixes
-  with / separators. Excluded subtrees skip file events, directory registration
-  and reconciliation; initial indexing and editor events are unchanged. Regex
-  input is bounded to 128 patterns and 65536 UTF-8 bytes, with 1 MiB compilation
-  and lazy DFA budgets each. Invalid regex/config input fails initialization.
-  Old poll options/environment switches are ignored. Reconciliation reloads only
-  clean buffers, with a 20000-entry walk and 4096 changed-path budget; new files
-  beyond the walk budget may remain undiscovered. Never invoke Go for detection.
+  retries registration. Windows/macOS FSEvents watch merged roots recursively;
+  other platforms discover nonrecursive directory watches. Default registration
+  budgets are 128 roots, 4096 directories and 20000 entries, configured by
+  `fileWatchMaxRoots`, `fileWatchMaxDirectories`, `fileWatchMaxEntries` (0
+  removes the application limit). Directory/entry budgets apply only to
+  nonrecursive backends; OS limits remain. `fileWatchExcludeDirectories` regexes
+  match relative directory ancestor prefixes with / separators. Excluded subtrees
+  skip file events, directory registration and reconciliation; initial indexing
+  and editor events are unchanged. Regex input is bounded to 128 patterns and
+  65536 UTF-8 bytes, with 1 MiB compilation and lazy DFA budgets each. Invalid
+  regex/config input fails initialization. Old poll options/environment switches
+  are ignored. Reconciliation reloads only clean buffers, with a 4096-entry local
+  directory-subtree walk cap and 4096 changed-path budget. Never invoke Go for
+  detection.
 - Do not retain closed-file sources, ASTs or type graphs between requests. Read a
   closed source once with a bounded handle; open buffers override disk contents.
   Document excluded files as detached orphan packages with bounded sibling

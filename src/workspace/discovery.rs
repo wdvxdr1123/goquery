@@ -185,14 +185,16 @@ fn transition_exclusions(
     (excluded, walk)
 }
 
-/// Collect every Go file below `root` using the shared traversal rules, recording
-/// unselected nested modules as exclusions.
+/// Collect every Go file and module manifest below `root` using the shared
+/// traversal rules, recording unselected nested modules as exclusions.
 fn root_files(
     root: &Path,
     modules: &HashMap<PathBuf, String>,
     excluded: &mut HashSet<PathBuf>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut files = Vec::new();
+    let mut manifests = Vec::new();
+    let nested_manifests = std::cell::RefCell::new(Vec::new());
     for entry in WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -203,9 +205,11 @@ fn root_files(
             if ignored_directory(entry.file_name()) {
                 return false;
             }
-            if entry.path().join("go.mod").is_file() {
+            let manifest = entry.path().join("go.mod");
+            if manifest.is_file() {
                 if !modules.contains_key(entry.path()) {
                     excluded.insert(entry.path().to_path_buf());
+                    nested_manifests.borrow_mut().push(manifest);
                 }
                 return false;
             }
@@ -213,11 +217,22 @@ fn root_files(
         })
         .filter_map(Result::ok)
     {
-        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "go") {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "go") {
             files.push(entry.into_path());
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "go.mod" || name == "go.work")
+        {
+            manifests.push(entry.into_path());
         }
     }
-    files
+    manifests.extend(nested_manifests.into_inner());
+    (files, manifests)
 }
 
 impl Workspace {
@@ -447,16 +462,48 @@ impl Workspace {
             })
     }
 
+    /// Seed disk stamps for discovered manifests and workspace-root manifests so
+    /// targeted watch events can compare against them without a startup rescan.
+    fn record_manifest_stamps(&mut self, manifests: &[PathBuf]) {
+        for manifest in manifests {
+            if let Some(stamp) = crate::index::DiskStamp::of(manifest) {
+                self.manifest_stamps.insert(manifest.clone(), stamp);
+            }
+        }
+        let mut extra = Vec::new();
+        for dir in self
+            .folders
+            .iter()
+            .chain(self.roots.iter())
+            .chain(self.main_modules.iter())
+        {
+            extra.push(dir.join("go.mod"));
+            extra.push(dir.join("go.work"));
+        }
+        for dir in &self.excluded_modules {
+            extra.push(dir.join("go.mod"));
+        }
+        for manifest in extra {
+            if let Some(stamp) = crate::index::DiskStamp::of(&manifest) {
+                self.manifest_stamps.insert(manifest, stamp);
+            }
+        }
+    }
+
     /// Clear the index and walk every root. Returns the number of walked roots.
     fn install_full(&mut self) -> usize {
         self.files.clear();
         self.excluded_modules.clear();
         self.sdk_packages.clear();
         self.dependency_packages.clear();
+        self.manifest_stamps.clear();
         let mut excluded = HashSet::new();
         let mut files = Vec::new();
+        let mut manifests = Vec::new();
         for root in &self.roots {
-            files.extend(root_files(root, &self.modules, &mut excluded));
+            let (root_go, root_manifests) = root_files(root, &self.modules, &mut excluded);
+            files.extend(root_go);
+            manifests.extend(root_manifests);
         }
         for file in files {
             if let Some(stub) = self.indexed_file(&file) {
@@ -465,6 +512,7 @@ impl Workspace {
         }
         self.excluded_modules = excluded.into_iter().collect();
         self.excluded_modules.sort();
+        self.record_manifest_stamps(&manifests);
         self.roots.len()
     }
 
@@ -507,10 +555,19 @@ impl Workspace {
         let retained = self.files.len();
         self.detached = detached;
         self.nested_files = nested;
+        self.manifest_stamps.retain(|manifest, _| {
+            self.roots.iter().any(|root| manifest.starts_with(root))
+                || self
+                    .folders
+                    .iter()
+                    .any(|folder| manifest.starts_with(folder))
+        });
         // A full install clears the exclusion set while walking roots; mirror
         // that so an explicit root below an excluded module still gets indexed.
+        let mut manifests = Vec::new();
         for root in &roots_to_walk {
-            let files = root_files(root, &self.modules, &mut excluded);
+            let (files, root_manifests) = root_files(root, &self.modules, &mut excluded);
+            manifests.extend(root_manifests);
             for file in files {
                 if let Some(stub) = self.indexed_file(&file) {
                     self.files.insert(file, stub);
@@ -519,6 +576,7 @@ impl Workspace {
         }
         self.excluded_modules = excluded.into_iter().collect();
         self.excluded_modules.sort();
+        self.record_manifest_stamps(&manifests);
         InstallOutcome {
             retained,
             walked: roots_to_walk.len(),

@@ -114,7 +114,6 @@ impl Workspace {
         self.configure_view_targets();
         self.sdk_root = sdk::discover(options, &go_env)
             .map_err(|error| (crate::error::INVALID_PARAMS, error))?;
-        self.started_at = Some(crate::index::DiskStamp::now_nanos());
         let roots = params["workspaceFolders"]
             .as_array()
             .map(|folders| {

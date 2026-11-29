@@ -144,18 +144,6 @@ impl DiskStamp {
             len: metadata.len(),
         }
     }
-
-    pub(crate) fn modified_nanos(self) -> Option<u64> {
-        self.modified.map(NonZeroU64::get)
-    }
-
-    /// Current wall clock in the same units as [`Self::modified`].
-    pub(crate) fn now_nanos() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0)
-    }
 }
 
 #[derive(Default)]

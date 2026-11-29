@@ -49,14 +49,9 @@ pub struct Workspace {
     pub(super) open: HashMap<PathBuf, String>,
     /// Dirty/stamp bookkeeping for event-triggered disk reconciliation.
     pub(super) open_state: HashMap<PathBuf, OpenState>,
-    /// Disk identities of go.mod/go.work manifests seen at the last module scan.
+    /// Disk identities of go.mod/go.work manifests seeded during module planning
+    /// and updated on targeted manifest events.
     pub(super) manifest_stamps: HashMap<PathBuf, DiskStamp>,
-    /// First reconciliation records existing manifests as the baseline.
-    pub(super) manifest_baseline: bool,
-    /// Server start: only files modified after it are
-    /// candidates for newly becoming part of the build, so pre-existing
-    /// build-constraint-excluded files are not reparsed on every reconciliation.
-    pub(super) started_at: Option<u64>,
     /// Disk identities of recently checked non-indexable Go files (e.g. a tag
     /// change was checked and still excluded); bounded in reconciliation.
     pub(super) unindexed_stamps: HashMap<PathBuf, DiskStamp>,
