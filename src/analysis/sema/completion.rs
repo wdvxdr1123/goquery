@@ -3,7 +3,7 @@ use super::{CallableView, MemberTypeView, RecordMask, Semantics};
 use crate::analysis::engine::check::region::RegionInfo;
 use crate::analysis::engine::obj::{DeclId, ObjectRef, SymbolOrigin};
 use crate::analysis::engine::types::{Mode, Operand, Selection, TypeArena, TypeForm, TypeId};
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet;
 use std::path::Path;
 
 pub(crate) const COMPLETION_MASK: RecordMask = RecordMask::DEFS
@@ -180,7 +180,7 @@ impl<'a> Semantics<'a> {
         if request.used.len() > crate::analysis::engine::budget::MAX_NODES {
             return None;
         }
-        let used: HashSet<_> = request
+        let used: FxHashSet<_> = request
             .used
             .iter()
             .filter_map(|span| region.use_by_span(*span))

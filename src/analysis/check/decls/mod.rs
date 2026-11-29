@@ -5,12 +5,12 @@
 mod const_eval;
 mod values;
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use crate::analysis::engine::budget::{MAX_BYTES, MAX_DECL_CACHE, MAX_DEPTH};
 use crate::analysis::engine::obj::DeclId;
 use crate::analysis::engine::types::{Mode, Operand, TypeArena, TypeId};
+use crate::fxhash::FxHashMap;
 use crate::syntax::{ExprId, TypeSyntax};
 
 pub(in crate::analysis::engine) use const_eval::eval_package_const_expr;
@@ -27,7 +27,7 @@ enum DeclEntry {
 /// Request-scoped resolver and cache of cross-file / cross-package declarations.
 /// Only declaration header slices are read on demand; bodies are never parsed here.
 pub(crate) struct DeclResolver<'a> {
-    slots: HashMap<DeclId<'a>, DeclEntry>,
+    slots: FxHashMap<DeclId<'a>, DeclEntry>,
     obj_path: Vec<DeclId<'a>>,
 }
 
@@ -37,7 +37,7 @@ pub(crate) type DeclTable<'a> = DeclResolver<'a>;
 impl<'a> DeclResolver<'a> {
     pub(crate) fn new() -> Self {
         Self {
-            slots: HashMap::new(),
+            slots: FxHashMap::default(),
             obj_path: Vec::new(),
         }
     }

@@ -1,10 +1,10 @@
 //! Conservative metadata reachability, independent of promotion and visibility.
 use crate::analysis::sema as locals;
 use crate::bloom::Fingerprint;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::{TypeConstructor, TypeInfo};
 use crate::workspace::Workspace;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(super) type OwnerKey<'a> = (Option<&'a Path>, &'a str, &'a str);
@@ -22,7 +22,7 @@ const MAX_LOCAL_ALIASES: usize = 4_096;
 /// interface `I` only if every required method name (excluding universe `Error`)
 /// is declared in `P` or in some package transitively imported by `P`.
 pub(super) struct PackageReachability<'a> {
-    pkg_ids: HashMap<(&'a Path, &'a str), usize>,
+    pkg_ids: FxHashMap<(&'a Path, &'a str), usize>,
     transitive_masks: Vec<u64>,
     needed_mask: u64,
 }
@@ -64,8 +64,8 @@ impl<'a> PackageReachability<'a> {
             .map(|name| Fingerprint::new(name.as_bytes()))
             .collect();
 
-        let mut pkg_ids: HashMap<(&'a Path, &'a str), usize> = HashMap::new();
-        let mut dir_imports: HashMap<&'a Path, Option<String>> = HashMap::new();
+        let mut pkg_ids: FxHashMap<(&'a Path, &'a str), usize> = FxHashMap::default();
+        let mut dir_imports: FxHashMap<&'a Path, Option<String>> = FxHashMap::default();
         let mut pkg_dirs: Vec<&'a Path> = Vec::new();
         let mut pkg_importable: Vec<bool> = Vec::new();
         let mut direct_masks: Vec<u64> = Vec::new();
@@ -151,7 +151,7 @@ impl<'a> PackageReachability<'a> {
         }
 
         let num_pkgs = pkg_ids.len();
-        let mut import_map: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut import_map: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         for pkg_id in 0..num_pkgs {
             if !pkg_importable[pkg_id] {
                 continue;
@@ -245,43 +245,43 @@ fn is_external_test_file(path: &Path, package: &str) -> bool {
 pub(super) struct Candidates<'a> {
     view: crate::analysis::resolve::View<'a>,
     required_bitmask: u64,
-    pub(super) receivers: HashSet<OwnerKey<'a>>,
-    pub(super) matching: HashSet<OwnerKey<'a>>,
+    pub(super) receivers: FxHashSet<OwnerKey<'a>>,
+    pub(super) matching: FxHashSet<OwnerKey<'a>>,
     /// One bit per queried required method name, set for receiver owners that
     /// declare at least one of them. Query-local and bounded with the owners.
-    pub(super) owner_masks: HashMap<OwnerKey<'a>, u64>,
+    pub(super) owner_masks: FxHashMap<OwnerKey<'a>, u64>,
     pub(super) masks_complete: bool,
     /// Same-package type aliases recorded during collection so methods declared
     /// on a type alias (`type A = Real; func (A) M()`) propagate soundly to `Real`.
-    local_aliases: HashMap<OwnerKey<'a>, Option<&'a str>>,
+    local_aliases: FxHashMap<OwnerKey<'a>, Option<&'a str>>,
     aliases_complete: bool,
-    alias_unknown_packages: HashSet<(Option<&'a Path>, &'a str)>,
+    alias_unknown_packages: FxHashSet<(Option<&'a Path>, &'a str)>,
     /// Per-package receiver-name coverage and required-method declarations,
     /// built lazily when the global owner inventory fell back. Packages are
     /// bounded and each inventory only keeps the queried names.
-    package_inventory: HashMap<(Option<&'a Path>, &'a str), PackageInventory<'a>>,
+    package_inventory: FxHashMap<(Option<&'a Path>, &'a str), PackageInventory<'a>>,
     package_methods_complete: bool,
     package_method_entries: usize,
     /// Required-name receiver inventory for the whole query scope, built in the
     /// same pass as the owner masks. Only owners that declare a queried name are
     /// kept, so this stays far below the complete receiver-owner bound.
-    restricted: HashMap<OwnerKey<'a>, Restricted<'a>>,
+    restricted: FxHashMap<OwnerKey<'a>, Restricted<'a>>,
     restricted_complete: bool,
-    coverage_memo: HashMap<(&'a Path, usize), Option<u64>>,
-    coverage_active: HashSet<(&'a Path, usize)>,
+    coverage_memo: FxHashMap<(&'a Path, usize), Option<u64>>,
+    coverage_active: FxHashSet<(&'a Path, usize)>,
     /// Memoized lower bound of 64-bit `TypeInfo::method_name_bit` required by an
     /// interface (direct methods union transitively embedded interfaces).
-    iface_required_memo: HashMap<(&'a Path, usize), u64>,
-    iface_required_active: HashSet<(&'a Path, usize)>,
-    absent: HashSet<(&'a Path, usize)>,
+    iface_required_memo: FxHashMap<(&'a Path, usize), u64>,
+    iface_required_active: FxHashSet<(&'a Path, usize)>,
+    absent: FxHashSet<(&'a Path, usize)>,
     /// Exact file scope and the immutable request view bound this candidate memo.
-    declarations: HashMap<(&'a Path, &'a str), ResolvedDecl<'a>>,
+    declarations: FxHashMap<(&'a Path, &'a str), ResolvedDecl<'a>>,
     /// Package-level memo for unqualified type names in files without dot imports.
-    pkg_declarations: HashMap<OwnerKey<'a>, ResolvedDecl<'a>>,
+    pkg_declarations: FxHashMap<OwnerKey<'a>, ResolvedDecl<'a>>,
     /// Cross-file memo for imported type names keyed by `(import_path, member)`.
-    imported_declarations: HashMap<(&'a str, &'a str), ResolvedDecl<'a>>,
+    imported_declarations: FxHashMap<(&'a str, &'a str), ResolvedDecl<'a>>,
     /// Memo for `view.declared_package_name` keyed by import path.
-    import_pkg_names: HashMap<&'a str, Option<&'a str>>,
+    import_pkg_names: FxHashMap<&'a str, Option<&'a str>>,
     pub(super) coverage_calls: usize,
     pub(super) coverage_unknowns: usize,
     pub(super) resolution_calls: usize,
@@ -296,8 +296,8 @@ pub(super) struct Candidates<'a> {
 }
 
 struct PackageInventory<'a> {
-    masks: HashMap<&'a str, u64>,
-    methods: HashMap<&'a str, Vec<(&'a PathBuf, &'a Symbol)>>,
+    masks: FxHashMap<&'a str, u64>,
+    methods: FxHashMap<&'a str, Vec<(&'a PathBuf, &'a Symbol)>>,
 }
 
 impl<'a> Candidates<'a> {
@@ -305,27 +305,27 @@ impl<'a> Candidates<'a> {
         Self {
             view,
             required_bitmask,
-            receivers: HashSet::new(),
-            matching: HashSet::new(),
-            owner_masks: HashMap::new(),
+            receivers: FxHashSet::default(),
+            matching: FxHashSet::default(),
+            owner_masks: FxHashMap::default(),
             masks_complete: true,
-            local_aliases: HashMap::new(),
+            local_aliases: FxHashMap::default(),
             aliases_complete: true,
-            alias_unknown_packages: HashSet::new(),
-            package_inventory: HashMap::new(),
+            alias_unknown_packages: FxHashSet::default(),
+            package_inventory: FxHashMap::default(),
             package_methods_complete: true,
             package_method_entries: 0,
-            restricted: HashMap::new(),
+            restricted: FxHashMap::default(),
             restricted_complete: true,
-            coverage_memo: HashMap::new(),
-            coverage_active: HashSet::new(),
-            iface_required_memo: HashMap::new(),
-            iface_required_active: HashSet::new(),
-            absent: HashSet::new(),
-            declarations: HashMap::new(),
-            pkg_declarations: HashMap::new(),
-            imported_declarations: HashMap::new(),
-            import_pkg_names: HashMap::new(),
+            coverage_memo: FxHashMap::default(),
+            coverage_active: FxHashSet::default(),
+            iface_required_memo: FxHashMap::default(),
+            iface_required_active: FxHashSet::default(),
+            absent: FxHashSet::default(),
+            declarations: FxHashMap::default(),
+            pkg_declarations: FxHashMap::default(),
+            imported_declarations: FxHashMap::default(),
+            import_pkg_names: FxHashMap::default(),
             coverage_calls: 0,
             coverage_unknowns: 0,
             resolution_calls: 0,
@@ -541,8 +541,8 @@ impl<'a> Candidates<'a> {
                 return None;
             }
             let mut inventory = PackageInventory {
-                masks: HashMap::new(),
-                methods: HashMap::new(),
+                masks: FxHashMap::default(),
+                methods: FxHashMap::default(),
             };
             self.inventories += 1;
             for (path, symbol) in self.view.package_symbols(file) {
@@ -722,7 +722,7 @@ impl<'a> Candidates<'a> {
         workspace: &'a Workspace,
         file: &'a Path,
         owner: &'a Symbol,
-        shadows: &HashSet<(Option<&'a Path>, &'a str)>,
+        shadows: &FxHashSet<(Option<&'a Path>, &'a str)>,
         shadows_complete: bool,
     ) -> u64 {
         self.interface_required_mask_inner(workspace, file, owner, 0, shadows, shadows_complete)
@@ -734,7 +734,7 @@ impl<'a> Candidates<'a> {
         file: &'a Path,
         owner: &'a Symbol,
         depth: usize,
-        shadows: &HashSet<(Option<&'a Path>, &'a str)>,
+        shadows: &FxHashSet<(Option<&'a Path>, &'a str)>,
         shadows_complete: bool,
     ) -> u64 {
         if depth > 32 {
@@ -838,7 +838,7 @@ impl<'a> Candidates<'a> {
         workspace: &'a Workspace,
         mut file: &'a Path,
         mut symbol: &'a Symbol,
-        shadows: &HashSet<(Option<&'a Path>, &'a str)>,
+        shadows: &FxHashSet<(Option<&'a Path>, &'a str)>,
         shadows_complete: bool,
     ) -> bool {
         for _ in 0..64 {
@@ -903,7 +903,7 @@ impl<'a> Candidates<'a> {
         owner: &'a Symbol,
         required: &[&str],
         depth: usize,
-        shadows: &HashSet<(Option<&'a Path>, &'a str)>,
+        shadows: &FxHashSet<(Option<&'a Path>, &'a str)>,
         shadows_complete: bool,
     ) -> Option<u64> {
         let key = (file, owner.start);
@@ -945,7 +945,7 @@ impl<'a> Candidates<'a> {
         embedded: &'a str,
         required: &[&str],
         depth: usize,
-        shadows: &HashSet<(Option<&'a Path>, &'a str)>,
+        shadows: &FxHashSet<(Option<&'a Path>, &'a str)>,
         shadows_complete: bool,
     ) -> Option<u64> {
         let spelling = embedded.trim_start();
@@ -1016,7 +1016,7 @@ impl<'a> Candidates<'a> {
         owner: &'a Symbol,
         required: &[&str],
         depth: usize,
-        shadows: &HashSet<(Option<&'a Path>, &'a str)>,
+        shadows: &FxHashSet<(Option<&'a Path>, &'a str)>,
         shadows_complete: bool,
     ) -> Option<u64> {
         if depth > 32 || required.len() > 64 {
@@ -1146,7 +1146,7 @@ impl<'a> Candidates<'a> {
         required: &[&str],
     ) -> bool {
         let mut pending = vec![(file, owner)];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         while let Some((file, owner)) = pending.pop() {
             if self.absent.contains(&(file, owner.start)) || !seen.insert((file, owner.start)) {
                 continue;
@@ -1224,7 +1224,7 @@ impl<'a> Candidates<'a> {
         required: &[&str],
     ) -> bool {
         let mut pending = vec![(file, owner)];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         while let Some((file, owner)) = pending.pop() {
             if self.absent.contains(&(file, owner.start)) || !seen.insert((file, owner.start)) {
                 continue;
@@ -1511,10 +1511,10 @@ fn builtin(name: &str) -> bool {
 mod tests {
     use super::{Candidates, PackageReachability};
     use crate::analysis::query::Context;
+    use crate::fxhash::FxHashSet;
     use crate::syntax::TypeInfo;
     use crate::workspace::{self, Workspace};
     use serde_json::json;
-    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1674,7 +1674,7 @@ mod tests {
         let file = find_file(&ws, "sup/sup.go");
         let mut candidates =
             Candidates::new(crate::analysis::resolve::View::for_file(&ws, file), 0);
-        let shadows = HashSet::new();
+        let shadows = FxHashSet::default();
         let sym = |name: &str| {
             ws.files[file]
                 .symbols

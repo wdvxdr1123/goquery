@@ -12,11 +12,11 @@ use crate::analysis::sema::{
     decl_object, imported_name_in as imported_name, is_builtin_function as builtin_function,
     is_builtin_type as builtin_type, is_builtin_universe as builtin,
 };
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::index::IndexedSymbol;
 use crate::workspace::Workspace;
 use roles::{CollectedTokens, Span, TokenLayout, TokenName, TokenRole, span_range};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -123,14 +123,14 @@ impl<'a> Context<'a> {
         let builtin_buf = workspace.builtin_file();
         let builtin_file = builtin_buf.as_deref();
 
-        let exact_symbols: HashMap<Span, (&'a Path, &'a IndexedSymbol)> = stub
+        let exact_symbols: FxHashMap<Span, (&'a Path, &'a IndexedSymbol)> = stub
             .symbols
             .iter()
             .map(|s| ([s.start as u32, s.end as u32], (file, s)))
             .collect();
 
-        let mut outer_package: HashMap<&'a str, Option<(&'a PathBuf, &'a IndexedSymbol)>> =
-            HashMap::new();
+        let mut outer_package: FxHashMap<&'a str, Option<(&'a PathBuf, &'a IndexedSymbol)>> =
+            FxHashMap::default();
         for (path, symbol) in crate::analysis::resolve::file_symbol_iter(workspace, file) {
             if symbol.name != "_" {
                 outer_package
@@ -140,7 +140,7 @@ impl<'a> Context<'a> {
             }
         }
 
-        let imported_names: HashSet<&'a str> = stub
+        let imported_names: FxHashSet<&'a str> = stub
             .imports
             .iter()
             .filter(|i| !i.is_dot() && !i.is_blank())
@@ -164,8 +164,8 @@ impl<'a> Context<'a> {
             lexical: &lexical_tokens,
             lex_idx: 0,
             name_idx: 0,
-            formatting: HashMap::new(),
-            decl_shapes: HashMap::new(),
+            formatting: FxHashMap::default(),
+            decl_shapes: FxHashMap::default(),
             tokens: Vec::with_capacity(layout.names.len() + lexical_tokens.len()),
         };
 
@@ -324,16 +324,16 @@ struct TokenEmitter<'a, 'q> {
     file: &'a Path,
     source: &'q str,
     builtin_file: Option<&'q Path>,
-    exact_symbols: &'q HashMap<Span, (&'a Path, &'a IndexedSymbol)>,
-    outer_package: &'q HashMap<&'a str, Option<(&'a PathBuf, &'a IndexedSymbol)>>,
-    imported_names: &'q HashSet<&'a str>,
+    exact_symbols: &'q FxHashMap<Span, (&'a Path, &'a IndexedSymbol)>,
+    outer_package: &'q FxHashMap<&'a str, Option<(&'a PathBuf, &'a IndexedSymbol)>>,
+    imported_names: &'q FxHashSet<&'a str>,
     include_shapes: bool,
     window_bounds: Option<(usize, usize)>,
     lexical: &'q [(Span, SemanticTokenKind)],
     lex_idx: usize,
     name_idx: usize,
-    formatting: HashMap<Range<usize>, Vec<Range<usize>>>,
-    decl_shapes: HashMap<(usize, bool), u64>,
+    formatting: FxHashMap<Range<usize>, Vec<Range<usize>>>,
+    decl_shapes: FxHashMap<(usize, bool), u64>,
     tokens: Vec<SemanticToken>,
 }
 

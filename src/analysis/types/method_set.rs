@@ -3,7 +3,8 @@ use super::lookup::{Step, collect_indices, has_owner_cycle};
 use super::ty::CheckMode;
 use super::{MAX_DEPTH, MethodLookup, Selection, SelectionKind, Ty, TypeArena, TypeId};
 use crate::analysis::engine::obj::{DeclId, MemberDeclId, MethodOrigin, ObjectRef};
-use std::collections::{BTreeMap, HashSet};
+use crate::fxhash::FxHashSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const MAX_PKG_METHODS: usize = 4096;
@@ -143,7 +144,7 @@ impl<'a> TypeArena<'a> {
             }
             return Some(candidates);
         }
-        let mut aliases = HashSet::new();
+        let mut aliases = FxHashSet::default();
         for (_, stub) in self
             .workspace
             .package_files_in_view(declaration.file, self.build_view)

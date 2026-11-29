@@ -4,9 +4,9 @@ use crate::analysis::budget::MAX_BYTES;
 use crate::analysis::sema::{
     DeclId, MethodOrigin, Object, RecordMask, RegionMode, RegionView, Semantics, TypeRef,
 };
+use crate::fxhash::FxHashMap;
 use crate::syntax::{self, Lexer, Token, TokenKind};
 use crate::workspace::Workspace;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
@@ -332,7 +332,7 @@ pub(crate) fn collect_region_format_directives<'a>(
     view: &mut RegionView<'_, 'a>,
     window: Option<(usize, usize)>,
     candidates: &mut usize,
-    out: &mut HashMap<Range<usize>, Vec<Range<usize>>>,
+    out: &mut FxHashMap<Range<usize>, Vec<Range<usize>>>,
 ) {
     let mut spans = Vec::new();
     for call in view.calls() {

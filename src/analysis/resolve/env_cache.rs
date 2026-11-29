@@ -4,8 +4,8 @@ use super::{UnqualifiedLookup, View};
 use crate::analysis::engine::budget::MAX_DECL_CACHE;
 use crate::analysis::engine::obj::DeclId;
 use crate::analysis::engine::scope as locals;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::workspace::{BuildView, Workspace};
-use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -178,15 +178,15 @@ impl<'a> SourceScratch<'a> {
 }
 
 pub(crate) struct PkgMethodIndex<'a> {
-    pub(crate) by_recv_and_name: HashMap<(&'a str, &'a str), Vec<DeclId<'a>>>,
-    pub(crate) alias_methods_by_name: HashMap<&'a str, Vec<DeclId<'a>>>,
-    pub(crate) by_recv: HashMap<&'a str, Vec<DeclId<'a>>>,
+    pub(crate) by_recv_and_name: FxHashMap<(&'a str, &'a str), Vec<DeclId<'a>>>,
+    pub(crate) alias_methods_by_name: FxHashMap<&'a str, Vec<DeclId<'a>>>,
+    pub(crate) by_recv: FxHashMap<&'a str, Vec<DeclId<'a>>>,
     pub(crate) alias_methods: Vec<DeclId<'a>>,
 }
 
 impl<'a> PkgMethodIndex<'a> {
     fn build(workspace: &'a Workspace, decl_file: &'a Path, view: BuildView<'a>) -> Option<Self> {
-        let mut alias_names: HashSet<&'a str> = HashSet::new();
+        let mut alias_names: FxHashSet<&'a str> = FxHashSet::default();
         let mut files: Vec<(&'a PathBuf, &'a crate::index::IndexedFile)> = Vec::new();
         for (file, stub) in workspace.package_files_in_view(decl_file, view) {
             for sym in &stub.symbols {
@@ -200,9 +200,10 @@ impl<'a> PkgMethodIndex<'a> {
             files.push((file, stub));
         }
 
-        let mut by_recv_and_name: HashMap<(&'a str, &'a str), Vec<DeclId<'a>>> = HashMap::new();
-        let mut alias_methods_by_name: HashMap<&'a str, Vec<DeclId<'a>>> = HashMap::new();
-        let mut by_recv: HashMap<&'a str, Vec<DeclId<'a>>> = HashMap::new();
+        let mut by_recv_and_name: FxHashMap<(&'a str, &'a str), Vec<DeclId<'a>>> =
+            FxHashMap::default();
+        let mut alias_methods_by_name: FxHashMap<&'a str, Vec<DeclId<'a>>> = FxHashMap::default();
+        let mut by_recv: FxHashMap<&'a str, Vec<DeclId<'a>>> = FxHashMap::default();
         let mut alias_methods: Vec<DeclId<'a>> = Vec::new();
         let mut count = 0usize;
         for (file, stub) in files {
@@ -269,7 +270,7 @@ pub(crate) struct MethodHeader {
 
 #[derive(Default)]
 struct MethodHeaders<'a> {
-    entries: HashMap<DeclId<'a>, Arc<MethodHeader>>,
+    entries: FxHashMap<DeclId<'a>, Arc<MethodHeader>>,
     bytes: usize,
 }
 
@@ -280,20 +281,20 @@ pub(crate) type TypeNameLookup<'a> = Option<Option<DeclId<'a>>>;
 
 #[derive(Default)]
 struct FileEnvEntry<'a> {
-    imports: HashMap<Box<str>, Option<([u32; 2], &'a Path)>>,
+    imports: FxHashMap<Box<str>, Option<([u32; 2], &'a Path)>>,
     import_spans: Option<Vec<[u32; 2]>>,
-    imported_decls: HashMap<Box<str>, HashMap<Box<str>, Option<DeclId<'a>>>>,
-    unqualified: HashMap<Box<str>, UnqualifiedLookup<'a>>,
-    type_names: HashMap<Box<str>, TypeNameLookup<'a>>,
+    imported_decls: FxHashMap<Box<str>, FxHashMap<Box<str>, Option<DeclId<'a>>>>,
+    unqualified: FxHashMap<Box<str>, UnqualifiedLookup<'a>>,
+    type_names: FxHashMap<Box<str>, TypeNameLookup<'a>>,
 }
 
 /// Bounded per-file lookup cache shared across [`DeclTable`] and type resolution.
 pub(crate) struct FileEnvCache<'a> {
     view: BuildView<'a>,
-    files: HashMap<&'a Path, FileEnvEntry<'a>>,
+    files: FxHashMap<&'a Path, FileEnvEntry<'a>>,
     entries: usize,
     bytes: usize,
-    pkg_methods: HashMap<(&'a Path, &'a str, bool), Option<PkgMethodIndex<'a>>>,
+    pkg_methods: FxHashMap<(&'a Path, &'a str, bool), Option<PkgMethodIndex<'a>>>,
     method_headers: MethodHeaders<'a>,
     source_scratch: SourceScratch<'a>,
 }
@@ -302,10 +303,10 @@ impl<'a> FileEnvCache<'a> {
     pub(crate) fn new(view: BuildView<'a>) -> Self {
         Self {
             view,
-            files: HashMap::new(),
+            files: FxHashMap::default(),
             entries: 0,
             bytes: 0,
-            pkg_methods: HashMap::new(),
+            pkg_methods: FxHashMap::default(),
             method_headers: MethodHeaders::default(),
             source_scratch: SourceScratch::default(),
         }

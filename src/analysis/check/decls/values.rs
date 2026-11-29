@@ -1,7 +1,6 @@
 //! Package-level `const` and `var` declaration resolution, including
 //! whole `const (...)` group batch caching for [`DeclResolver`].
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::analysis::engine::budget::{MAX_BYTES, MAX_DECL_CACHE, MAX_DEPTH};
@@ -11,6 +10,7 @@ use crate::analysis::engine::check::{ExprOutcome, RegionChecker};
 use crate::analysis::engine::obj::DeclId;
 use crate::analysis::engine::scope::tree::ScopeTree;
 use crate::analysis::engine::types::{Mode, Operand, TypeArena};
+use crate::fxhash::FxHashMap;
 use crate::syntax::{BlockTree, DeclSpecKind, ExprId, StmtId, StmtKind};
 
 /// Maximum sibling constants opportunistically seeded from a single `const (...)`
@@ -152,7 +152,8 @@ impl<'a> DeclResolver<'a> {
             let Some(file_stub) = arena.workspace().files.get(decl.file) else {
                 return Some(target_op);
             };
-            let mut group_symbols: HashMap<usize, &'a crate::index::IndexedSymbol> = HashMap::new();
+            let mut group_symbols: FxHashMap<usize, &'a crate::index::IndexedSymbol> =
+                FxHashMap::default();
             for sym in &file_stub.symbols {
                 if sym.is_const() && span.start <= sym.start && sym.start < span.end {
                     group_symbols.insert(sym.start, sym);

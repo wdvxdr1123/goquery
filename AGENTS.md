@@ -50,7 +50,8 @@ as the semantic reference, for editors and AI-assisted development.
 - Leaf modules at the crate root: `syntax` (Go lexer/parser/AST/view),
   `fuzzy` (gopls-derived symbol and completion matchers), `buildconstraint`
   (`//go:build` parsing/tags), `gomod` (`go.mod`/`go.work` directives and
-  versions), `bloom` (fixed-storage negative filters), `text` (UTF-16/byte maps),
+  versions), `bloom` (fixed-storage negative filters), `fxhash` (zero-dependency
+  deterministic hash tables for internal analysis), `text` (UTF-16/byte maps),
   `error` (shared JSON-RPC/LSP error codes).
 - `src/lib.rs` exposes `pub mod syntax` and `pub mod fuzzy` (and `run`); all
   other modules are private. `tests/stdio.rs` uses `goquery::syntax` /

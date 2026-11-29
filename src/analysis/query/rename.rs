@@ -9,11 +9,11 @@ use super::{Context, ReferenceTarget, SourceLocation, SourceRange};
 use crate::analysis::resolve::MemberDescription;
 use crate::analysis::resolve::{self, NameProbe};
 use crate::analysis::sema::{MemberDeclId, RecordMask, RegionMode, SemanticObject, SymbolOrigin};
+use crate::fxhash::FxHashSet;
 use crate::index::{IndexedFile, IndexedSymbol as Symbol};
 use crate::syntax::{Lexer, MemberKind, TokenKind};
 use crate::text::SourceMap;
 use crate::workspace::Workspace;
-use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -1316,7 +1316,7 @@ impl<'a> Context<'a> {
         };
         let import_path = workspace.import_path(target_file);
         let mut edits = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         for (candidate, stub) in candidates {
             self.check_cancelled()?;
             if !seen.insert(candidate.as_path()) {

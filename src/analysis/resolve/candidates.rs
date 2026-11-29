@@ -1,16 +1,16 @@
 //! Query-local reverse import reachability, without loading candidate sources.
 use crate::analysis::engine::resolve;
 use crate::bloom::Fingerprint;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::index::{IndexedFile, IndexedSymbol as Symbol};
 use crate::workspace::Workspace;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 type Package<'a> = (&'a Path, &'a str);
 
 /// Reverse import reachability is a necessary condition for inheriting an
 /// unexported method from another package.
-pub(crate) struct DependentPackages<'a>(HashSet<Package<'a>>);
+pub(crate) struct DependentPackages<'a>(FxHashSet<Package<'a>>);
 
 impl DependentPackages<'_> {
     pub(crate) fn contains(&self, file: &Path, stub: &IndexedFile) -> bool {
@@ -105,8 +105,8 @@ pub(super) fn dependent_packages<'a>(
     // This deliberately overapproximates embedding paths; resolution below
     // still proves the identity of every reference. Rebuilding per query
     // incorporates unsaved imports, build selection and module boundaries.
-    let mut paths = HashMap::new();
-    let mut importers: HashMap<&str, HashSet<Package<'_>>> = HashMap::new();
+    let mut paths = FxHashMap::default();
+    let mut importers: FxHashMap<&str, FxHashSet<Package<'_>>> = FxHashMap::default();
     let mut edges = 0;
     for (path, stub) in workspace
         .files
@@ -138,7 +138,7 @@ pub(super) fn dependent_packages<'a>(
             }
         }
     }
-    let mut packages = HashSet::from([root]);
+    let mut packages = FxHashSet::from_iter([root]);
     let mut pending = vec![root];
     while let Some(package) = pending.pop() {
         let Some(Some(path)) = paths.get(&package) else {

@@ -9,6 +9,7 @@ mod buildconstraint;
 mod error;
 mod features;
 pub mod fuzzy;
+mod fxhash;
 mod gomod;
 mod index;
 mod server;

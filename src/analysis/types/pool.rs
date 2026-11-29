@@ -5,7 +5,7 @@ use super::ty::{
     Term, TypeParamData, TypeParamId,
 };
 use super::{Direction, Field, Method, Ty, TypeId};
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 use std::path::Path;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -66,7 +66,7 @@ pub(super) struct ArenaPool<'a> {
     pub(super) epoch: u16,
     pub(super) node_limit: usize,
     pub(super) byte_limit: usize,
-    pub(super) interner: HashMap<InternKey, TypeId>,
+    pub(super) interner: FxHashMap<InternKey, TypeId>,
     pub(super) nodes: Vec<Ty>,
     pub(super) arguments: Vec<TypeId>,
     pub(super) origins: Vec<NamedOriginData<'a>>,
@@ -75,17 +75,17 @@ pub(super) struct ArenaPool<'a> {
     pub(super) signatures: Vec<SignatureData>,
     pub(super) type_params: Vec<TypeParamData<'a>>,
     pub(super) param_names: String,
-    pub(super) formal_params: HashMap<(&'a Path, u32), TypeId>,
+    pub(super) formal_params: FxHashMap<(&'a Path, u32), TypeId>,
     pub(super) fields: Vec<Field>,
     pub(super) field_bytes: usize,
     pub(super) methods: Vec<Method<'a>>,
     pub(super) method_bytes: usize,
     pub(super) terms: Vec<Term>,
-    pub(super) interface_sets: HashMap<TypeId, super::sets::TypeSet>,
+    pub(super) interface_sets: FxHashMap<TypeId, super::sets::TypeSet>,
     pub(super) signature_names: Vec<SignatureNames>,
     pub(super) signature_name_bytes: String,
-    pub(super) expansions: HashMap<TypeId, TypeId>,
-    pub(super) named_checks: HashMap<TypeId, NamedCheckState>,
+    pub(super) expansions: FxHashMap<TypeId, TypeId>,
+    pub(super) named_checks: FxHashMap<TypeId, NamedCheckState>,
 }
 
 impl<'a> ArenaPool<'a> {
@@ -95,7 +95,7 @@ impl<'a> ArenaPool<'a> {
             epoch,
             node_limit,
             byte_limit,
-            interner: HashMap::new(),
+            interner: FxHashMap::default(),
             nodes: Vec::new(),
             arguments: Vec::new(),
             origins: Vec::new(),
@@ -104,17 +104,17 @@ impl<'a> ArenaPool<'a> {
             signatures: Vec::new(),
             type_params: Vec::new(),
             param_names: String::new(),
-            formal_params: HashMap::new(),
+            formal_params: FxHashMap::default(),
             fields: Vec::new(),
             field_bytes: 0,
             methods: Vec::new(),
             method_bytes: 0,
             terms: Vec::new(),
-            interface_sets: HashMap::new(),
+            interface_sets: FxHashMap::default(),
             signature_names: Vec::new(),
             signature_name_bytes: String::new(),
-            expansions: HashMap::new(),
-            named_checks: HashMap::new(),
+            expansions: FxHashMap::default(),
+            named_checks: FxHashMap::default(),
         }
     }
 

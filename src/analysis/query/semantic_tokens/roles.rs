@@ -1,12 +1,12 @@
 //! Streaming syntax-role classification for semantic tokens without `Locals`.
 use super::lexical::{self, LexicalScan};
+use crate::fxhash::FxHashMap;
 use crate::index::IndexedFile;
 use crate::syntax::{
     BlockTree, Expr, ExprId, ExprKind, InterfaceMemberNode, Lexer, Signature, SignatureName,
     SignatureNameKind, StmtKind, TokenKind, TypeReference, TypeSyntax, TypeTreeKind,
 };
 use crate::workspace::Workspace;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
@@ -734,7 +734,7 @@ impl TokenLayout {
     }
 
     fn literal_elements(&mut self, expressions: &[Expr], base: usize) {
-        let mut contexts: HashMap<(u32, bool), u32> = HashMap::new();
+        let mut contexts: FxHashMap<(u32, bool), u32> = FxHashMap::default();
         for (id, expression) in expressions.iter().enumerate() {
             let ExprKind::Composite {
                 literal_type: Some(ty),

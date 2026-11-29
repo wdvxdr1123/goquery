@@ -13,8 +13,8 @@ use crate::analysis::engine::budget::{
 };
 use crate::analysis::engine::obj::DeclId;
 use crate::analysis::engine::resolve::FileEnvCache;
+use crate::fxhash::FxHashMap;
 use crate::workspace::{BuildView, Workspace};
-use std::collections::HashMap;
 use std::ops::{Deref, DerefMut, Range};
 use std::path::Path;
 
@@ -22,16 +22,16 @@ use std::path::Path;
 pub(in crate::analysis::engine::types) struct DeclArena<'a> {
     pub(in crate::analysis::engine::types) pool: ArenaPool<'a>,
     pub(in crate::analysis::engine::types) concrete_methods:
-        HashMap<DeclId<'a>, ConcreteMethodMemo>,
-    pub(in crate::analysis::engine::types) package_origins: HashMap<DeclId<'a>, OriginId>,
+        FxHashMap<DeclId<'a>, ConcreteMethodMemo>,
+    pub(in crate::analysis::engine::types) package_origins: FxHashMap<DeclId<'a>, OriginId>,
 }
 
 impl<'a> DeclArena<'a> {
     fn new() -> Self {
         Self {
             pool: ArenaPool::new(false, 0, MAX_DECL_ARENA_NODES, MAX_BYTES * 3),
-            concrete_methods: HashMap::new(),
-            package_origins: HashMap::new(),
+            concrete_methods: FxHashMap::default(),
+            package_origins: FxHashMap::default(),
         }
     }
 }
@@ -79,8 +79,8 @@ const _: () = assert!(std::mem::size_of::<LocalWatermark>() <= 72);
 pub(in crate::analysis::engine::types) struct LocalArena<'a> {
     pub(in crate::analysis::engine::types) epoch: u16,
     pub(in crate::analysis::engine::types) pool: ArenaPool<'a>,
-    pub(in crate::analysis::engine::types) local_origins: HashMap<(&'a Path, u32, u32), TypeId>,
-    pub(in crate::analysis::engine::types) local_type_meta: HashMap<OriginId, LocalTypeMeta>,
+    pub(in crate::analysis::engine::types) local_origins: FxHashMap<(&'a Path, u32, u32), TypeId>,
+    pub(in crate::analysis::engine::types) local_type_meta: FxHashMap<OriginId, LocalTypeMeta>,
     pub(in crate::analysis::engine::types) local_text: String,
 }
 
@@ -89,8 +89,8 @@ impl<'a> LocalArena<'a> {
         Self {
             epoch: 1,
             pool: ArenaPool::new(true, 1, MAX_LOCAL_ARENA_NODES, MAX_BYTES),
-            local_origins: HashMap::new(),
-            local_type_meta: HashMap::new(),
+            local_origins: FxHashMap::default(),
+            local_type_meta: FxHashMap::default(),
             local_text: String::new(),
         }
     }

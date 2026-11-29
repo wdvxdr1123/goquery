@@ -9,11 +9,11 @@ mod query;
 use super::{Context, SourceLocation, SourceRange};
 pub(crate) use document::{DocumentSymbol, DocumentSymbolKind, document_symbols};
 
+use crate::fxhash::FxHashSet;
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::MemberKind;
 use query::Query;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::path::Path;
 
 const MAX_RESULTS: usize = 100;
@@ -60,7 +60,7 @@ impl<'a, View> Context<'a, View> {
         // to an external test package get a synthetic import-path suffix.
         // Borrow the exceptional regular-package identities for this request;
         // rebuilding handles unsaved package clauses and file invalidation.
-        let regular_test_names: HashSet<_> = self
+        let regular_test_names: FxHashSet<_> = self
             .workspace
             .files
             .iter()

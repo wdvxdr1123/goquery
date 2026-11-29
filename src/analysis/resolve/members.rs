@@ -2,11 +2,11 @@
 use super::exported;
 use crate::analysis::engine::budget::MAX_BYTES;
 use crate::analysis::engine::obj::{DeclId, MemberDeclId, MethodOrigin, NamedObject, ObjectRef};
+use crate::fxhash::FxHashMap;
 use crate::index::IndexedSymbol;
 use crate::syntax::{AggregateMember, MemberKind, TokenKind};
 use crate::text::SourceMap;
 use crate::workspace::Workspace;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::Range;
 
@@ -88,7 +88,7 @@ impl<'a> MemberDeclId<'a> {
 
 pub(crate) struct MemberIds<'a> {
     workspace: &'a Workspace,
-    headers: HashMap<DeclId<'a>, Vec<(&'a str, MemberDeclId<'a>)>>,
+    headers: FxHashMap<DeclId<'a>, Vec<(&'a str, MemberDeclId<'a>)>>,
     bytes: usize,
     identities: usize,
     source_scratch: super::env_cache::SourceScratch<'a>,
@@ -98,7 +98,7 @@ impl<'a> MemberIds<'a> {
     pub(crate) fn new(workspace: &'a Workspace) -> Self {
         Self {
             workspace,
-            headers: HashMap::new(),
+            headers: FxHashMap::default(),
             bytes: 0,
             identities: 0,
             source_scratch: super::env_cache::SourceScratch::default(),

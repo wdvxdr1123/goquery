@@ -8,9 +8,9 @@
 use super::Context;
 use crate::analysis::sema::MAX_DIAGNOSTICS;
 pub(crate) use crate::analysis::sema::{Code, Diagnostic, Kind};
+use crate::fxhash::FxHashSet;
 use crate::syntax::{self, view};
 use crate::workspace::Workspace;
-use std::collections::HashSet;
 use std::ops::Range;
 
 /// One provably unused import, with the deletion gopls applies for
@@ -203,7 +203,7 @@ fn unused_imports_of(
             Some((name, spec))
         })
         .collect();
-    let mut unreferenced: HashSet<_> = named_specs.iter().map(|(name, _)| *name).collect();
+    let mut unreferenced: FxHashSet<_> = named_specs.iter().map(|(name, _)| *name).collect();
     if !unreferenced.is_empty() {
         for name in syntax::qualified_prefixes(source) {
             unreferenced.remove(name);

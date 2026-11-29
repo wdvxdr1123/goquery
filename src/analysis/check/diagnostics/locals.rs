@@ -3,7 +3,7 @@ use super::{Code, Diagnostic, Kind, Related};
 use crate::analysis::engine::check::region::{MAX_REGION_DIAGNOSTICS, RecordMask, RegionInfo};
 use crate::analysis::engine::obj::{ObjectRef, SymbolOrigin};
 use crate::analysis::engine::scope::tree::LocalBindingKind;
-use std::collections::HashMap;
+use crate::fxhash::FxHashMap;
 
 impl RegionInfo<'_> {
     /// Local errors are proved by this region's native identities. Incomplete
@@ -22,7 +22,7 @@ impl RegionInfo<'_> {
         let mut duplicates = vec![false; self.scopes.bindings.len()];
         for node_index in 0..self.scopes.nodes.len() {
             let node = self.scopes.nodes[node_index];
-            let mut declarations = HashMap::new();
+            let mut declarations = FxHashMap::default();
             let mut current = node.last_binding;
             while let Some(id) = current {
                 let binding = self.scopes.bindings[id.0 as usize];
@@ -89,7 +89,7 @@ impl RegionInfo<'_> {
             }
             // All implicit case bindings share the guard's source selection.
             // Reading the variable in any case satisfies the declaration.
-            let mut switches = HashMap::new();
+            let mut switches = FxHashMap::default();
             for (index, binding) in self.scopes.bindings.iter().enumerate() {
                 if binding.kind == LocalBindingKind::TypeSwitchVar {
                     *switches.entry(binding.name_span).or_insert(false) |= used[index];

@@ -1,12 +1,11 @@
 //! Bounded per-region `untyped` delayed-typing table and context-type propagation.
 
-use std::collections::HashMap;
-
 use crate::analysis::engine::budget::{MAX_DEPTH, MAX_NODES};
 use crate::analysis::engine::check::RegionChecker;
 use crate::analysis::engine::check::record::push_expr_type;
 use crate::analysis::engine::check::region::RecordMask;
 use crate::analysis::engine::types::{BasicKind, Mode, Operand, TypeId};
+use crate::fxhash::FxHashMap;
 use crate::syntax::{ExprId, ExprKind};
 
 /// Entry in [`UntypedTable`] mirroring `go/types.exprInfo`.
@@ -19,13 +18,13 @@ pub(super) struct UntypedEntry {
 
 /// Bounded per-region table of untyped constant/nil/shift expressions awaiting context typing.
 pub(in crate::analysis::engine::check) struct UntypedTable {
-    entries: HashMap<usize, UntypedEntry>,
+    entries: FxHashMap<usize, UntypedEntry>,
 }
 
 impl UntypedTable {
     pub(in crate::analysis::engine::check) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
         }
     }
 

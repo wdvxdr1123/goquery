@@ -4,10 +4,11 @@ use super::{Context, SymbolTarget};
 use crate::analysis::resolve::MemberDescription;
 use crate::analysis::resolve::{MemberId, MemberIds};
 use crate::analysis::sema::{DeclId, MethodOrigin, NamedObject, ObjectRef, Semantics};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::{MemberKind, TypeConstructor, TypeInfo};
 use crate::workspace::Workspace;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,8 @@ type ShapeKey<'a> = ObjectRef<'a>;
 
 struct Search<'a> {
     workspace: &'a Workspace,
-    matches: HashMap<(Key<'a>, Key<'a>), Option<bool>>,
-    shapes: HashMap<ShapeKey<'a>, Option<MethodShape>>,
+    matches: FxHashMap<(Key<'a>, Key<'a>), Option<bool>>,
+    shapes: FxHashMap<ShapeKey<'a>, Option<MethodShape>>,
     member_ids: MemberIds<'a>,
 }
 
@@ -350,8 +351,8 @@ impl<'a, View> Context<'a, View> {
             .and_then(|origin| view.dependent_packages(origin));
         let mut search = Search {
             workspace: self.workspace,
-            matches: HashMap::new(),
-            shapes: HashMap::new(),
+            matches: FxHashMap::default(),
+            shapes: FxHashMap::default(),
             member_ids: MemberIds::new(self.workspace),
         };
         let mut results = BTreeMap::new();
@@ -379,7 +380,7 @@ impl<'a, View> Context<'a, View> {
         let mut indexed = true;
         // Packages that shadow a predeclared type name; only those need the
         // expensive universe-name resolution below.
-        let mut shadowing: HashSet<(Option<&Path>, &str)> = HashSet::new();
+        let mut shadowing: FxHashSet<(Option<&Path>, &str)> = FxHashSet::default();
         let mut shadowing_complete = true;
         let mut candidates = Candidates::new(self.resolver(), required_bitmask);
         let detached_target = self.workspace.is_detached(file);
@@ -495,7 +496,7 @@ impl<'a, View> Context<'a, View> {
         let mut constructor_kinds = BTreeMap::new();
         let mut possible_calls = 0usize;
         let mut possible_time = Duration::ZERO;
-        let mut target_shapes: HashMap<&'a str, Option<MethodShape>> = HashMap::new();
+        let mut target_shapes: FxHashMap<&'a str, Option<MethodShape>> = FxHashMap::default();
         let mut fast_plain = 0usize;
         let mut fast_no_inventory = 0usize;
         let mut fast_rejected = 0usize;

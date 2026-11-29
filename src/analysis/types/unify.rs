@@ -2,7 +2,7 @@
 //! equivalence classes (`P <-> Q`), occurs check, substitution, and schema matching.
 use super::predicates::TypePairs;
 use super::{MAX_DEPTH, MAX_NODES, Tags, Ty, TypeId, TypeStore};
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UnifyMode {
@@ -23,14 +23,14 @@ struct Handle {
 #[derive(Clone)]
 pub(super) struct UnifierState {
     handles: Vec<Handle>,
-    indices: HashMap<TypeId, usize>,
+    indices: FxHashMap<TypeId, usize>,
 }
 
 pub(super) struct Unifier<'u, 'a> {
     store: &'u mut TypeStore<'a>,
     mode: UnifyMode,
     handles: Vec<Handle>,
-    indices: HashMap<TypeId, usize>,
+    indices: FxHashMap<TypeId, usize>,
 }
 
 impl<'u, 'a> Unifier<'u, 'a> {
@@ -39,7 +39,7 @@ impl<'u, 'a> Unifier<'u, 'a> {
             store,
             mode,
             handles: Vec::new(),
-            indices: HashMap::new(),
+            indices: FxHashMap::default(),
         }
     }
 
@@ -137,7 +137,7 @@ impl<'u, 'a> Unifier<'u, 'a> {
 
     fn occurs_in(&mut self, target_root: usize, input: TypeId) -> Option<bool> {
         let mut pending = vec![(input, 0usize)];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         while let Some((ty, depth)) = pending.pop() {
             self.store.step()?;
             if depth >= MAX_DEPTH {

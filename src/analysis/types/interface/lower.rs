@@ -5,8 +5,8 @@ use crate::analysis::engine::types::ty::Term;
 use crate::analysis::engine::types::{
     CheckOutcome, MAX_BYTES, MAX_DEPTH, Ty, TypeArena, TypeId, UnknownReason, sets,
 };
+use crate::fxhash::FxHashSet;
 use crate::syntax::{InterfaceMemberNode, TypeNodeId, TypeSyntax, TypeTreeKind};
-use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 
@@ -264,7 +264,7 @@ impl<'a> TypeArena<'a> {
         let mut embeddeds = Vec::new();
         let mut has_type_elements = false;
         let mut comparable = false;
-        let mut explicit = HashSet::new();
+        let mut explicit = FxHashSet::default();
         for member in parsed.interface_members(members_range) {
             match member {
                 InterfaceMemberNode::Method {
