@@ -7,7 +7,6 @@ use crate::analysis::sema::{
 };
 use crate::index::IndexedSymbol as Symbol;
 use crate::syntax::{AggregateMember, TokenKind};
-use crate::text::SourceMap;
 
 pub(super) fn generic_completion(
     doc: DocumentView<'_, '_>,
@@ -15,11 +14,9 @@ pub(super) fn generic_completion(
     location: &SignatureSource<'_>,
     symbol: &Symbol,
 ) -> Option<Presentation> {
-    let start = location.map.offset(symbol.range.start)?;
-    let end = symbol
-        .body()
-        .map(|body| body.start)
-        .or_else(|| location.map.offset(symbol.range.end))?;
+    let decl = symbol.declaration()?;
+    let start = decl.start;
+    let end = symbol.body().map_or(decl.end, |body| body.start);
     let header = location
         .source
         .get(start..end)
@@ -125,7 +122,6 @@ pub(super) fn member_presentation(
     member: &super::CompletionMember<'_>,
     view: Option<&crate::analysis::sema::MemberTypeView>,
     source: Option<&str>,
-    map: Option<&SourceMap<'_>>,
     declaration: &str,
     entries: &[AggregateMember],
 ) -> Option<Presentation> {
@@ -134,11 +130,9 @@ pub(super) fn member_presentation(
     let signature = view.callable.as_ref().and_then(|callable| {
         let header = member.method.and_then(|(_, method)| {
             let source = source?;
-            let start = map?.offset(method.range.start)?;
-            let end = method
-                .body()
-                .map(|body| body.start)
-                .or_else(|| map?.offset(method.range.end))?;
+            let decl = method.declaration()?;
+            let start = decl.start;
+            let end = method.body().map_or(decl.end, |body| body.start);
             let header = source.get(start..end)?;
             (header.len() <= 16 * 1024).then_some(header)
         });

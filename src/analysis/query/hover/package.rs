@@ -46,7 +46,7 @@ pub(super) fn import_alias(
         }
         // gopls reports the import path literal's range for import-spec hover.
         let path_span = alias_path_span(source, span.start, &import.path)?;
-        let range = super::SourceRange::new(&crate::text::SourceMap::new(source), path_span);
+        let range = super::SourceRange::new(&context.source_map(), path_span);
         (name, import.path.clone(), range)
     };
     let package = context

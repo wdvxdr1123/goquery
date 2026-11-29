@@ -3,7 +3,6 @@ use super::super::documentation::{self as doc, Target};
 use crate::analysis::query::Context;
 use crate::analysis::sema::{MemberDeclId, MethodOrigin, SemanticObject, SymbolOrigin, VarKind};
 use crate::syntax::{Expr, ExprId, ExprKind};
-use crate::text::SourceMap;
 use std::borrow::Cow;
 
 pub(super) fn for_function(
@@ -123,9 +122,8 @@ pub(super) fn for_function(
             } else {
                 Cow::Owned(workspace.source(member.file)?)
             };
-            let map = SourceMap::new(&origin_source);
             let owner_base = member.owner.end;
-            let declaration = origin_source.get(owner_base..map.offset(member.owner.range.end)?)?;
+            let declaration = origin_source.get(owner_base..member.owner.declaration()?.end)?;
             let entries = crate::syntax::aggregate_members(declaration);
             let entry = member.entry(declaration, &entries)?;
             doc::attached(

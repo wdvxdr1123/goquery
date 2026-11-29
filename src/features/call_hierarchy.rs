@@ -13,21 +13,23 @@ pub(super) fn item<View>(context: &Context<'_, View>, file: &Path, symbol: &Symb
         |package| format!("{package} \u{2022} {filename}"),
     );
     let initializer = symbol.is_value();
-    let mut range = symbol.selection;
+    let mut range = symbol.selection();
     if initializer {
+        let target_decl = symbol.declaration();
         for sibling in context.file_symbols(file).unwrap_or(&[]) {
-            if sibling.range == symbol.range {
+            if sibling.declaration() == target_decl {
+                let sibling_selection = sibling.selection();
                 if (
-                    sibling.selection.start.line,
-                    sibling.selection.start.character,
+                    sibling_selection.start.line,
+                    sibling_selection.start.character,
                 ) < (range.start.line, range.start.character)
                 {
-                    range.start = sibling.selection.start;
+                    range.start = sibling_selection.start;
                 }
-                if (sibling.selection.end.line, sibling.selection.end.character)
+                if (sibling_selection.end.line, sibling_selection.end.character)
                     > (range.end.line, range.end.character)
                 {
-                    range.end = sibling.selection.end;
+                    range.end = sibling_selection.end;
                 }
             }
         }

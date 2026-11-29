@@ -2,7 +2,6 @@
 use crate::analysis::query::Context;
 use crate::features::completion::render::EditContext;
 use crate::features::document;
-use crate::text::SourceMap;
 use serde_json::{Value, json};
 
 pub(in crate::features) fn execute(
@@ -23,7 +22,7 @@ pub(in crate::features) fn execute(
         config.documentation.then_some(&mut render_documentation),
     )?;
     let source = context.source();
-    let map = SourceMap::new(source);
+    let map = context.source_map();
     let edit = EditContext {
         config,
         source,

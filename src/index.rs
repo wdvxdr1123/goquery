@@ -6,7 +6,7 @@ use crate::text::SourceMap;
 use identifiers::IdentifierFilter;
 use std::num::NonZeroU64;
 use std::ops::Range;
-use tower_lsp::lsp_types::Range as LspRange;
+use tower_lsp::lsp_types::{Position as LspPosition, Range as LspRange};
 
 pub use crate::syntax::SymbolKind;
 
@@ -21,8 +21,9 @@ pub struct IndexedSymbol {
     declaration: [u32; 2],
     pub start: usize,
     pub end: usize,
-    pub selection: LspRange,
-    pub range: LspRange,
+    /// Selection start position; Go identifiers never span newlines, so the
+    /// full `LspRange` is reconstructed in O(1) from `selection_start` + `name`.
+    selection_start: LspPosition,
     /// Header/content digest for this declaration (name, kind, receiver and
     /// written signature/type/initializer bytes). Used to diff which declaration
     /// names changed between two edits; no source text is retained.
@@ -38,6 +39,33 @@ impl std::ops::Deref for IndexedSymbol {
 }
 
 impl IndexedSymbol {
+    /// UTF-16 selection start position of the declared identifier.
+    #[inline]
+    pub(crate) fn selection_start(&self) -> LspPosition {
+        self.selection_start
+    }
+
+    /// Reconstructs the identifier's UTF-16 `LspRange` without retaining an
+    /// extra `Position` per symbol (Go identifiers are always single-line).
+    #[inline]
+    pub(crate) fn selection(&self) -> LspRange {
+        let len_utf16 = if self.syntax.name.is_ascii() {
+            self.syntax.name.len()
+        } else {
+            self.syntax.name.encode_utf16().count()
+        };
+        LspRange {
+            start: self.selection_start,
+            end: LspPosition {
+                line: self.selection_start.line,
+                character: self
+                    .selection_start
+                    .character
+                    .saturating_add(len_utf16 as u32),
+            },
+        }
+    }
+
     /// A 15 MiB source fits in compact offsets. Reconstruct function-body spans
     /// only when queried; the sentinel represents an absent/unavailable body.
     pub(crate) fn body(&self) -> Option<Range<usize>> {
@@ -97,7 +125,7 @@ pub(crate) struct DiskStamp {
 const _: () = {
     assert!(std::mem::size_of::<DiskStamp>() <= 16);
     assert!(std::mem::size_of::<Option<DiskStamp>>() <= 24);
-    assert!(std::mem::size_of::<IndexedSymbol>() <= 120);
+    assert!(std::mem::size_of::<IndexedSymbol>() <= 96);
 };
 
 impl DiskStamp {
@@ -180,9 +208,10 @@ impl IndexedFile {
 }
 
 pub fn index_source(source: &str) -> IndexedFile {
-    let parsed = crate::syntax::stub(source);
+    let mut identifiers = IdentifierFilter::default();
+    let parsed = crate::syntax::stub_with_identifiers(source, |ident| identifiers.insert(ident));
     let declaration_digest = declaration_digest(source, &parsed.symbols);
-    let map = SourceMap::new(source);
+    let map = (!parsed.symbols.is_empty()).then(|| SourceMap::new(source));
     let mut import_paths = BloomFilter::new();
     let mut declarations = BloomFilter::new();
     let mut declared_methods = 0u64;
@@ -228,7 +257,7 @@ pub fn index_source(source: &str) -> IndexedFile {
         has_universe_shadow,
         has_type_alias,
         declared_methods,
-        identifiers: IdentifierFilter::new(source),
+        identifiers,
         import_paths,
         declarations,
         package: parsed.package.into(),
@@ -256,8 +285,10 @@ pub fn index_source(source: &str) -> IndexedFile {
                 ];
                 let start = syntax.selection.start;
                 let end = syntax.selection.end;
-                let selection = map.range(syntax.selection.start, syntax.selection.end);
-                let range = map.range(syntax.range.start, syntax.range.end);
+                let selection_start = map
+                    .as_ref()
+                    .expect("map initialized when symbols is non-empty")
+                    .position(syntax.selection.start);
                 let digest = symbol_digest(source, &syntax);
                 IndexedSymbol {
                     syntax: syntax.map_spans(
@@ -275,8 +306,7 @@ pub fn index_source(source: &str) -> IndexedFile {
                     declaration,
                     start,
                     end,
-                    selection,
-                    range,
+                    selection_start,
                     digest,
                 }
             })
@@ -444,7 +474,21 @@ mod tests {
         {
             assert!(std::mem::size_of::<TypeInfo>() <= 88);
             assert!(std::mem::size_of::<IndexedFile>() <= 416);
-            assert!(std::mem::size_of::<super::IndexedSymbol>() <= 120);
+            assert!(std::mem::size_of::<super::IndexedSymbol>() <= 96);
+        }
+
+        // Single-pass stub + identifier filter matches full standalone lexing,
+        // and reconstructed UTF-16 selection ranges match SourceMap::range even
+        // for Unicode identifiers on lines with multi-byte prefixes.
+        let unicode_src = "package p\n// 😀 prefix\nvar αβγ = 1\nfunc (t *T) 函数(x int) {\n\t_ = insideBody\n}\n";
+        let unicode_indexed = index_source(unicode_src);
+        assert_eq!(
+            unicode_indexed.identifiers,
+            super::IdentifierFilter::from_source(unicode_src)
+        );
+        let unicode_map = super::SourceMap::new(unicode_src);
+        for sym in &unicode_indexed.symbols {
+            assert_eq!(sym.selection(), unicode_map.range(sym.start, sym.end));
         }
     }
 

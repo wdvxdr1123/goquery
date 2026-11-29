@@ -4,7 +4,6 @@ use crate::analysis::query::Context;
 use crate::analysis::sema::{COMPLETION_MASK, CompletionProbe, DeclId, RegionMode, SemanticObject};
 use crate::fuzzy::CompletionMatcher;
 use crate::index::IndexedSymbol as Symbol;
-use crate::text::SourceMap;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -152,7 +151,6 @@ pub(super) fn collect(
     doc.check_cancelled()?;
     let file = doc.file();
     let source = doc.source();
-    let map = SourceMap::new(source);
     if matches!(expected, ExpectedKind::Any) {
         let probes: Vec<_> = candidates
             .items
@@ -209,11 +207,7 @@ pub(super) fn collect(
         }
     }
     doc.check_cancelled()?;
-    let edit = super::items::PresentationContext {
-        doc,
-        map: &map,
-        calls,
-    };
+    let edit = super::items::PresentationContext { doc, calls };
     let collection_time = collection_started.elapsed();
     let render_started = Instant::now();
     let items = super::items::project(

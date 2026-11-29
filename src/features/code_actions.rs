@@ -15,7 +15,7 @@ pub(super) fn execute(context: &Context<'_>, params: &Value) -> Result<Value, (i
         return Ok(Value::Null);
     }
     let source = context.source();
-    let map = SourceMap::new(source);
+    let map = context.source_map();
     let mut actions = Vec::new();
     if quickfix {
         let requested = requested_range(source, &params["range"]);

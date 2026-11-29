@@ -274,7 +274,6 @@ impl<'a> Semantics<'a> {
             &mut include,
             |region, arena, decls, body, sig| {
                 let mut view = super::RegionView {
-                    workspace: self.workspace,
                     file,
                     source,
                     region,

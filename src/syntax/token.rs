@@ -139,60 +139,89 @@ impl TokenKind {
     }
     /// Recognizes the longest operator/delimiter prefix and its byte length.
     pub fn from_symbol_prefix(text: &str) -> Option<(Self, usize)> {
-        const SYMBOLS: &[(&str, TokenKind)] = &[
-            ("<<=", TokenKind::ShlAssign),
-            (">>=", TokenKind::ShrAssign),
-            ("&^=", TokenKind::AndNotAssign),
-            ("...", TokenKind::Ellipsis),
-            ("<<", TokenKind::Shl),
-            (">>", TokenKind::Shr),
-            ("&^", TokenKind::AndNot),
-            ("+=", TokenKind::AddAssign),
-            ("-=", TokenKind::SubAssign),
-            ("*=", TokenKind::MulAssign),
-            ("/=", TokenKind::QuoAssign),
-            ("%=", TokenKind::RemAssign),
-            ("&=", TokenKind::AndAssign),
-            ("|=", TokenKind::OrAssign),
-            ("^=", TokenKind::XorAssign),
-            ("&&", TokenKind::Land),
-            ("||", TokenKind::Lor),
-            ("<-", TokenKind::Arrow),
-            ("++", TokenKind::Inc),
-            ("--", TokenKind::Dec),
-            ("==", TokenKind::Eql),
-            ("!=", TokenKind::Neq),
-            ("<=", TokenKind::Leq),
-            (">=", TokenKind::Geq),
-            (":=", TokenKind::Define),
-            ("+", TokenKind::Add),
-            ("-", TokenKind::Sub),
-            ("*", TokenKind::Mul),
-            ("/", TokenKind::Quo),
-            ("%", TokenKind::Rem),
-            ("&", TokenKind::And),
-            ("|", TokenKind::Or),
-            ("^", TokenKind::Xor),
-            ("<", TokenKind::Lss),
-            (">", TokenKind::Gtr),
-            ("=", TokenKind::Assign),
-            ("!", TokenKind::Not),
-            ("(", TokenKind::LParen),
-            ("[", TokenKind::LBrack),
-            ("{", TokenKind::LBrace),
-            (",", TokenKind::Comma),
-            (".", TokenKind::Period),
-            (")", TokenKind::RParen),
-            ("]", TokenKind::RBrack),
-            ("}", TokenKind::RBrace),
-            (";", TokenKind::Semicolon),
-            (":", TokenKind::Colon),
-            ("~", TokenKind::Tilde),
-        ];
-        SYMBOLS
-            .iter()
-            .find(|(spelling, _)| text.starts_with(spelling))
-            .map(|(spelling, kind)| (*kind, spelling.len()))
+        let bytes = text.as_bytes();
+        let first = *bytes.first()?;
+        let second = bytes.get(1).copied();
+        let third = bytes.get(2).copied();
+        Some(match first {
+            b'(' => (TokenKind::LParen, 1),
+            b')' => (TokenKind::RParen, 1),
+            b'[' => (TokenKind::LBrack, 1),
+            b']' => (TokenKind::RBrack, 1),
+            b'{' => (TokenKind::LBrace, 1),
+            b'}' => (TokenKind::RBrace, 1),
+            b',' => (TokenKind::Comma, 1),
+            b';' => (TokenKind::Semicolon, 1),
+            b'~' => (TokenKind::Tilde, 1),
+            b'.' => match (second, third) {
+                (Some(b'.'), Some(b'.')) => (TokenKind::Ellipsis, 3),
+                _ => (TokenKind::Period, 1),
+            },
+            b':' => match second {
+                Some(b'=') => (TokenKind::Define, 2),
+                _ => (TokenKind::Colon, 1),
+            },
+            b'=' => match second {
+                Some(b'=') => (TokenKind::Eql, 2),
+                _ => (TokenKind::Assign, 1),
+            },
+            b'!' => match second {
+                Some(b'=') => (TokenKind::Neq, 2),
+                _ => (TokenKind::Not, 1),
+            },
+            b'+' => match second {
+                Some(b'=') => (TokenKind::AddAssign, 2),
+                Some(b'+') => (TokenKind::Inc, 2),
+                _ => (TokenKind::Add, 1),
+            },
+            b'-' => match second {
+                Some(b'=') => (TokenKind::SubAssign, 2),
+                Some(b'-') => (TokenKind::Dec, 2),
+                _ => (TokenKind::Sub, 1),
+            },
+            b'*' => match second {
+                Some(b'=') => (TokenKind::MulAssign, 2),
+                _ => (TokenKind::Mul, 1),
+            },
+            b'/' => match second {
+                Some(b'=') => (TokenKind::QuoAssign, 2),
+                _ => (TokenKind::Quo, 1),
+            },
+            b'%' => match second {
+                Some(b'=') => (TokenKind::RemAssign, 2),
+                _ => (TokenKind::Rem, 1),
+            },
+            b'^' => match second {
+                Some(b'=') => (TokenKind::XorAssign, 2),
+                _ => (TokenKind::Xor, 1),
+            },
+            b'|' => match second {
+                Some(b'=') => (TokenKind::OrAssign, 2),
+                Some(b'|') => (TokenKind::Lor, 2),
+                _ => (TokenKind::Or, 1),
+            },
+            b'&' => match (second, third) {
+                (Some(b'^'), Some(b'=')) => (TokenKind::AndNotAssign, 3),
+                (Some(b'^'), _) => (TokenKind::AndNot, 2),
+                (Some(b'='), _) => (TokenKind::AndAssign, 2),
+                (Some(b'&'), _) => (TokenKind::Land, 2),
+                _ => (TokenKind::And, 1),
+            },
+            b'<' => match (second, third) {
+                (Some(b'<'), Some(b'=')) => (TokenKind::ShlAssign, 3),
+                (Some(b'<'), _) => (TokenKind::Shl, 2),
+                (Some(b'-'), _) => (TokenKind::Arrow, 2),
+                (Some(b'='), _) => (TokenKind::Leq, 2),
+                _ => (TokenKind::Lss, 1),
+            },
+            b'>' => match (second, third) {
+                (Some(b'>'), Some(b'=')) => (TokenKind::ShrAssign, 3),
+                (Some(b'>'), _) => (TokenKind::Shr, 2),
+                (Some(b'='), _) => (TokenKind::Geq, 2),
+                _ => (TokenKind::Gtr, 1),
+            },
+            _ => return None,
+        })
     }
 
     /// Fixed spelling, or none for source-backed literals and special tokens.

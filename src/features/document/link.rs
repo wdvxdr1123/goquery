@@ -1,6 +1,5 @@
 //! Document links for import paths, comment and string URLs.
 use crate::analysis::query::Context;
-use crate::text::SourceMap;
 use serde_json::{Value, json};
 
 pub(crate) fn execute(context: &Context<'_>) -> Result<Value, (i32, String)> {
@@ -8,8 +7,7 @@ pub(crate) fn execute(context: &Context<'_>) -> Result<Value, (i32, String)> {
     if links.is_empty() {
         return Ok(Value::Null);
     }
-    let source = context.source();
-    let map = SourceMap::new(source);
+    let map = context.source_map();
     Ok(Value::Array(
         links
             .into_iter()

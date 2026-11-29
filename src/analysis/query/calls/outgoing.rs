@@ -18,12 +18,10 @@ impl<'a, View> Context<'a, View> {
             return Ok(finish(groups));
         };
         let map = SourceMap::new(&source);
-        let Some(start) = map.offset(target.range.start) else {
+        let Some(decl) = target.declaration() else {
             return Ok(finish(groups));
         };
-        let Some(end) = map.offset(target.range.end) else {
-            return Ok(finish(groups));
-        };
+        let (start, end) = (decl.start, decl.end);
         if !target.is_value() && target.body().is_none() {
             return Ok(finish(groups));
         }

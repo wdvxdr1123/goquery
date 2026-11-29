@@ -328,7 +328,7 @@ impl<'a> MemberDescription<'a> {
 
     pub(crate) fn data_in_source(self, source: &str, map: &SourceMap<'_>) -> Option<MemberData> {
         let base = self.owner.end;
-        let declaration = source.get(base..map.offset(self.owner.range.end)?)?;
+        let declaration = source.get(base..self.owner.declaration()?.end)?;
         let entries = crate::syntax::aggregate_members(declaration);
         let entry = self.entry(declaration, &entries)?;
         let selection = self.selection(declaration, entry)?;

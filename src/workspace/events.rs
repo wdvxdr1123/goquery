@@ -599,7 +599,7 @@ impl Workspace {
         if !self.files.contains_key(file) {
             let next = source
                 .as_deref()
-                .and_then(|source| self.indexed_file_from(file, source));
+                .and_then(|source| self.indexed_file_from(file, source, None));
             if self.install_index(file, next) {
                 self.load_dependencies();
                 self.load_sdk();
@@ -691,14 +691,19 @@ impl Workspace {
             return None;
         }
         if let Some(source) = self.open_source(file) {
-            self.indexed_file_from(file, source)
+            self.indexed_file_from(file, source, None)
         } else {
-            let source = Self::read_source(file)?;
-            self.indexed_file_from(file, &source)
+            let (source, stamp) = Self::read_source_with_stamp(file)?;
+            self.indexed_file_from(file, &source, Some(stamp))
         }
     }
 
-    fn indexed_file_from(&self, file: &Path, source: &str) -> Option<IndexedFile> {
+    fn indexed_file_from(
+        &self,
+        file: &Path,
+        source: &str,
+        stamp: Option<index::DiskStamp>,
+    ) -> Option<IndexedFile> {
         if file.extension().is_none_or(|extension| extension != "go") {
             return None;
         }
@@ -716,16 +721,19 @@ impl Workspace {
         }
         let mut stub = index::index_source(source);
         stub.build_targets = self.build_membership(file, source);
-        stub.stamp = index::DiskStamp::of(file);
+        stub.stamp = stamp.or_else(|| index::DiskStamp::of(file));
         // A cgo-disabled build context excludes files importing "C", exactly as
         // the Go build system does; an enabled context contributes the `cgo` tag.
         if self.cgo_disabled && stub.imports.iter().any(|import| import.path == "C") {
             return None;
         }
+        let mut rewritten = false;
         for import in &mut stub.imports {
-            self.sdk_import_identity(file, &mut import.path);
+            rewritten |= self.sdk_import_identity(file, &mut import.path);
         }
-        stub.rebuild_import_filter();
+        if rewritten {
+            stub.rebuild_import_filter();
+        }
         Some(stub)
     }
 
@@ -745,10 +753,13 @@ impl Workspace {
         if self.cgo_disabled && stub.imports.iter().any(|import| import.path == "C") {
             return None;
         }
+        let mut rewritten = false;
         for import in &mut stub.imports {
-            self.sdk_import_identity(file, &mut import.path);
+            rewritten |= self.sdk_import_identity(file, &mut import.path);
         }
-        stub.rebuild_import_filter();
+        if rewritten {
+            stub.rebuild_import_filter();
+        }
         Some(stub)
     }
 

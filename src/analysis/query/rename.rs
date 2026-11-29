@@ -160,7 +160,7 @@ impl<'a> Context<'a> {
         if !prepare_renamable(self.workspace(), source, self.file(), &ident, &target) {
             return Ok(None);
         }
-        let map = SourceMap::new(source);
+        let map = self.source_map();
         Ok(Some(PrepareItem {
             range: SourceRange::new(&map, ident.clone()),
             placeholder: target_name(source, &target),
@@ -540,12 +540,11 @@ impl<'a> Context<'a> {
     }
 
     fn prepare_import(&self, import: &ImportAt) -> Option<PrepareItem> {
-        let source = self.source();
         let spec = import.spec.as_ref()?;
         if import.name == "_" {
             return None;
         }
-        let map = SourceMap::new(source);
+        let map = self.source_map();
         let range = match (&spec.alias, &import.cursor) {
             // A selected identifier (alias declaration or qualifier use) always
             // reports its own range, as gopls does for the ImportSpec object.
@@ -792,7 +791,7 @@ impl<'a> Context<'a> {
                 push_location_edits(&mut rows, locations);
                 rows.push(RenameEdit {
                     file: target_file.clone(),
-                    range: SourceRange::indexed_selection(&symbol.selection),
+                    range: SourceRange::indexed_selection(&symbol.selection()),
                     text: RenameText::Name,
                 });
                 self.embedded_type_consequences(target_file.as_path(), symbol, &mut rows)?;
@@ -817,7 +816,7 @@ impl<'a> Context<'a> {
             }
             Target::Local { selection, spans } => {
                 let source = self.source();
-                let map = SourceMap::new(source);
+                let map = self.source_map();
                 for span in spans {
                     rows.push(RenameEdit {
                         file: file.to_path_buf(),
@@ -883,8 +882,7 @@ impl<'a> Context<'a> {
                 });
             }
             Target::Label { spans } => {
-                let source = self.source();
-                let map = SourceMap::new(source);
+                let map = self.source_map();
                 for span in spans {
                     rows.push(RenameEdit {
                         file: file.to_path_buf(),
@@ -1106,7 +1104,7 @@ impl<'a> Context<'a> {
         let (decl_file, decl_range) = match target {
             Target::Global { file, symbol } => (
                 file.as_path(),
-                SourceRange::indexed_selection(&symbol.selection),
+                SourceRange::indexed_selection(&symbol.selection()),
             ),
             Target::Member(key) => {
                 let Some(member) = key.resolve(self.workspace()) else {
@@ -1659,9 +1657,8 @@ fn valid_identifier(name: &str) -> bool {
 
 /// Byte span of a member declaration identifier in `source`.
 fn member_declaration_span(member: &MemberDescription<'_>, source: &str) -> Option<Range<usize>> {
-    let map = SourceMap::new(source);
     let base = member.owner.end;
-    let end = map.offset(member.owner.range.end)?;
+    let end = member.owner.declaration()?.end;
     let declaration = source.get(base..end)?;
     let entries = crate::syntax::aggregate_members(declaration);
     let entry = member.entry(declaration, &entries)?;

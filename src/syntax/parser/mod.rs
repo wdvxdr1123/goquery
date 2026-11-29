@@ -13,6 +13,7 @@ mod types;
 
 pub use aggregate::{aggregate_members, aggregate_offset, type_parameter_end};
 pub use declarations::stub;
+pub(crate) use declarations::stub_with_identifiers;
 pub use expression::parse_expression;
 pub use file::validate_file;
 pub(crate) use file::validate_file_with_imports;

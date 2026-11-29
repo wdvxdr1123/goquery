@@ -371,10 +371,13 @@ impl Workspace {
         if self.cgo_disabled && stub.imports.iter().any(|import| import.path == "C") {
             return None;
         }
+        let mut rewritten = false;
         for import in &mut stub.imports {
-            self.sdk_import_identity(file, &mut import.path);
+            rewritten |= self.sdk_import_identity(file, &mut import.path);
         }
-        stub.rebuild_import_filter();
+        if rewritten {
+            stub.rebuild_import_filter();
+        }
         Some(stub)
     }
 }

@@ -35,6 +35,7 @@ pub use literal::quote_string;
 pub use parser::parse_constraint;
 pub use parser::parse_type;
 pub use parser::parse_type_prefix;
+pub(crate) use parser::stub_with_identifiers;
 pub use parser::validate_file;
 pub use parser::{DeclSpecKind, parse_block, parse_decl_spec, parse_declaration};
 pub use parser::{aggregate_members, aggregate_offset, type_parameter_end};

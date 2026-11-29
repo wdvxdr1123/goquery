@@ -5,7 +5,6 @@
 //! derived from the same read-only syntax index as folding.
 use crate::analysis::query::Context;
 use crate::syntax::view::{SyntaxIndex, has_cgo_path_literal};
-use crate::text::SourceMap;
 use crate::workspace;
 use serde_json::{Value, json};
 use tower_lsp::lsp_types::Range;
@@ -21,7 +20,7 @@ pub(super) fn execute(context: &Context<'_>) -> Result<Value, (i32, String)> {
     let Some(index) = SyntaxIndex::parse(source) else {
         return Ok(Value::Null);
     };
-    let map = SourceMap::new(source);
+    let map = context.source_map();
     let file = context.file();
     let mut lenses = Vec::new();
     // `goGenerateCodeLens` reports only the first directive in a file.

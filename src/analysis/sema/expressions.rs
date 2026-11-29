@@ -43,7 +43,6 @@ impl<'a> Semantics<'a> {
         .check_expr_outcome(root, None);
         region.finalize();
         let mut view = RegionView {
-            workspace: self.workspace,
             file,
             source: text,
             region: &region,

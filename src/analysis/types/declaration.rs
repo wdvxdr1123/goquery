@@ -413,9 +413,7 @@ impl<'a> TypeArena<'a> {
             }
             Ty::Interface(_) => {
                 let span = declaration.symbol.end..declaration.symbol.declaration()?.end;
-                let source = self
-                    .workspace
-                    .source_slice(declaration.file, span.clone())?;
+                let source = self.source_slice(declaration.file, span.clone())?;
                 let (header, signature) =
                     super::named::parse_type_parameters_of(&source, declaration.symbol.generic)?;
                 let names = super::constraints::parameter_names(header, &signature)?;

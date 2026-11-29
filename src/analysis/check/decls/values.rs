@@ -44,7 +44,7 @@ impl<'a> DeclResolver<'a> {
         if span.len() > MAX_BYTES {
             return None;
         }
-        let source = workspace.source_slice(decl.file, span.clone())?;
+        let source = arena.source_slice(decl.file, span.clone())?;
         let parsed = if group.is_some() {
             crate::syntax::parse_declaration(&source)
         } else {

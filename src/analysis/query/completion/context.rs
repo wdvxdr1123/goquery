@@ -5,7 +5,6 @@ use crate::analysis::sema::{
     CompletionSite, CursorBody, MemberRequest, MethodOrigin, SemanticObject,
 };
 use crate::syntax::{ExprKind, Lexer, TokenKind};
-use crate::text::SourceMap;
 
 impl<'a> Context<'a> {
     pub(in crate::analysis::query) fn completion_selector_members(
@@ -88,7 +87,7 @@ impl<'a> Context<'a> {
     ) -> Option<(CompletionMembers<'a>, bool)> {
         let body = body?;
         let source = self.source();
-        let map = SourceMap::new(source);
+        let map = self.source_map();
         let (expression, elements, opening) = body
             .tree
             .expressions

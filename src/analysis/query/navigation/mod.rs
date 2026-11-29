@@ -249,7 +249,7 @@ impl<'a> Context<'a> {
                 Some(self.asm_symbol_location(file, symbol).map_or_else(
                     || Location {
                         file: Cow::Borrowed(file.as_path()),
-                        range: SourceRange::indexed_selection(&symbol.selection),
+                        range: SourceRange::indexed_selection(&symbol.selection()),
                     },
                     |(file, range)| Location {
                         file: Cow::Owned(file),
@@ -647,7 +647,7 @@ impl<'a> Context<'a> {
         current_map: &mut Option<SourceMap<'source>>,
     ) -> Option<super::SourceRange> {
         if path == self.view.file {
-            let map = current_map.get_or_insert_with(|| SourceMap::new(self.source()));
+            let map = current_map.get_or_insert_with(|| self.source_map());
             Some(SourceRange::new(map, span.clone()))
         } else {
             let source = self.workspace.source(path)?;

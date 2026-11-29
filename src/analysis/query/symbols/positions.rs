@@ -27,7 +27,7 @@ impl<'a, View> Context<'a, View> {
                     let (Some(source), Some(map)) = (source.as_deref(), map.as_ref()) else {
                         continue;
                     };
-                    let Some(end) = map.offset(symbol.range.end) else {
+                    let Some(end) = symbol.declaration().map(|decl| decl.end) else {
                         continue;
                     };
                     let Some(declaration) = source.get(symbol.end..end) else {
@@ -47,7 +47,7 @@ impl<'a, View> Context<'a, View> {
                     )
                 } else {
                     {
-                        let range = symbol.selection;
+                        let range = symbol.selection();
                         SourceRange::coordinates(
                             (range.start.line, range.start.character),
                             (range.end.line, range.end.character),

@@ -173,7 +173,7 @@ fn doc_link_symbol(
                     })
                     .flatten();
             }
-            let start = symbol.selection.start;
+            let start = symbol.selection_start();
             return Some((origin.clone(), (start.line, start.character)));
         }
         let (origin, symbol) = resolver
@@ -193,7 +193,7 @@ fn doc_link_symbol(
     resolver
         .package_symbol(file, name)
         .map(|(path, symbol)| {
-            let start = symbol.selection.start;
+            let start = symbol.selection_start();
             (path.clone(), (start.line, start.character))
         })
         .or_else(|| {
@@ -225,7 +225,7 @@ fn member_location(
     )?;
     match member {
         ObjectRef::Method(MethodOrigin::Concrete(declaration)) => {
-            let start = declaration.symbol.selection.start;
+            let start = declaration.symbol.selection_start();
             Some((
                 declaration.file.to_path_buf(),
                 (start.line, start.character),
@@ -241,13 +241,10 @@ fn member_location(
             let end = (identity.selection[1] as usize).checked_sub(owner.end)?;
             source.get(start..end)?;
             let relative = crate::text::SourceMap::new(&source).position(start);
-            let line = owner.selection.end.line.checked_add(relative.line)?;
+            let owner_end = owner.selection().end;
+            let line = owner_end.line.checked_add(relative.line)?;
             let character = if relative.line == 0 {
-                owner
-                    .selection
-                    .end
-                    .character
-                    .checked_add(relative.character)?
+                owner_end.character.checked_add(relative.character)?
             } else {
                 relative.character
             };

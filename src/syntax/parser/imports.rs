@@ -8,7 +8,9 @@ pub(crate) struct ImportSpec {
     pub(crate) path: Range<usize>,
 }
 
-pub(super) fn import_spec(tokens: &mut Peekable<Lexer<'_>>) -> Option<ImportSpec> {
+pub(super) fn import_spec<I: Iterator<Item = Token>>(
+    tokens: &mut Peekable<I>,
+) -> Option<ImportSpec> {
     let alias = if matches!(tokens.peek()?.kind, TokenKind::Ident | TokenKind::Period) {
         tokens.next().map(|token| token.span)
     } else {

@@ -1,7 +1,6 @@
 //! Source declaration descriptions for exact indexed member names.
 use crate::analysis::resolve::MemberDescription;
 use crate::syntax::MemberKind;
-use crate::text::SourceMap;
 use crate::workspace::Workspace;
 use std::ops::Range;
 use std::path::Path;
@@ -11,14 +10,13 @@ pub(in crate::analysis::query) fn member_declaration_target<'a>(
     file: &Path,
     source: &str,
     selection: &Range<usize>,
-    map: &SourceMap<'_>,
 ) -> Option<MemberDescription<'a>> {
     let (file, stub) = workspace.files.get_key_value(file)?;
     for owner in &stub.symbols {
         let Some(info) = &owner.type_info else {
             continue;
         };
-        let end = map.offset(owner.range.end)?;
+        let end = owner.declaration()?.end;
         if !(owner.end <= selection.start && selection.end <= end) {
             continue;
         }

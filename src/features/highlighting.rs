@@ -9,7 +9,7 @@ pub(super) fn execute(
     config: &SemanticConfig,
 ) -> Result<Value, (i32, String)> {
     let tokens = context.semantic_tokens(None, config.type_shapes())?;
-    let mut encoder = Encoder::new(context.source(), config);
+    let mut encoder = Encoder::new(context.source(), context.source_map(), config);
     for token in tokens {
         encoder.push(token.span, token.kind, token.modifiers);
     }
@@ -25,9 +25,10 @@ pub(super) fn execute_range(
 ) -> Result<Value, (i32, String)> {
     let (start, end) = {
         let source = context.source();
-        let lines = line_starts(source);
-        let start = position_offset(source, &params["range"]["start"], &lines)?;
-        let end = position_offset(source, &params["range"]["end"], &lines)?;
+        let map = context.source_map();
+        let lines = map.lines();
+        let start = position_offset(source, &params["range"]["start"], lines)?;
+        let end = position_offset(source, &params["range"]["end"], lines)?;
         if start > end {
             return Err((0, format!("start (offset {start}) > end (offset {end})")));
         }
@@ -44,19 +45,12 @@ pub(super) fn execute_range(
         (start, end)
     };
     let tokens = context.semantic_tokens(Some(start..end), config.type_shapes())?;
-    let mut encoder = Encoder::with_window(context.source(), config, start..end);
+    let mut encoder =
+        Encoder::with_window(context.source(), context.source_map(), config, start..end);
     for token in tokens {
         encoder.push(token.span, token.kind, token.modifiers);
     }
     Ok(json!({"data": encoder.data}))
-}
-
-/// Byte offsets of line starts, matching gopls' `protocol.Mapper` line table
-/// (`[0]` plus the offset after every `\n`).
-fn line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-    starts
 }
 
 /// Converts an LSP UTF-16 position to a byte offset with gopls' validation
@@ -323,10 +317,10 @@ pub(super) struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    pub fn new(source: &'a str, config: &'a SemanticConfig) -> Self {
+    pub fn new(source: &'a str, map: SourceMap<'a>, config: &'a SemanticConfig) -> Self {
         Self {
             source,
-            map: SourceMap::new(source),
+            map,
             previous: (0, 0),
             data: Vec::new(),
             config,
@@ -335,10 +329,15 @@ impl<'a> Encoder<'a> {
     }
 
     /// Restricts encoding to tokens intersecting `window` (byte offsets).
-    pub fn with_window(source: &'a str, config: &'a SemanticConfig, window: Range<usize>) -> Self {
+    pub fn with_window(
+        source: &'a str,
+        map: SourceMap<'a>,
+        config: &'a SemanticConfig,
+        window: Range<usize>,
+    ) -> Self {
         Self {
             window: Some(window),
-            ..Self::new(source, config)
+            ..Self::new(source, map, config)
         }
     }
 

@@ -5,7 +5,6 @@
 //! only and is released with the request.
 use super::{Context, SourceRange};
 use crate::syntax::view::{FoldGroupKind, SyntaxIndex};
-use crate::text::SourceMap;
 use std::ops::Range;
 
 /// Folding kinds gopls reports; syntax-only regions have no kind.
@@ -23,10 +22,10 @@ pub(crate) struct FoldRange {
 
 pub(crate) fn execute(context: &Context<'_>) -> Result<Vec<FoldRange>, (i32, String)> {
     let source = context.source();
-    let map = SourceMap::new(source);
     let Some(index) = SyntaxIndex::parse(source) else {
         return Ok(Vec::new());
     };
+    let map = context.source_map();
     let mut spans: Vec<(Range<usize>, Option<FoldKind>)> = Vec::new();
     for raw in index.raw_strings() {
         spans.push((raw.clone(), None));

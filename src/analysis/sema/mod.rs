@@ -123,7 +123,6 @@ impl<'a> SemanticSession<'a> {
         }
         let cached = self.cached.as_ref()?;
         Some(RegionView {
-            workspace: self.workspace,
             file,
             source,
             region: &cached.region,
@@ -158,7 +157,6 @@ impl<'a> SemanticSession<'a> {
         }
         let cached = self.cached.as_ref()?;
         Some(RegionView {
-            workspace: self.workspace,
             file,
             source,
             region: &cached.region,
@@ -176,7 +174,6 @@ impl<'a> SemanticSession<'a> {
     ) -> Option<PackageView<'r, 'a>> {
         let file = self.intern_file(file)?;
         Some(PackageView {
-            workspace: self.workspace,
             file,
             source,
             arena: &mut self.arena,

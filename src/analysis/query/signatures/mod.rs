@@ -6,7 +6,6 @@ pub(in crate::analysis::query) mod label;
 pub(in crate::analysis::query) use self::label::CallableSignature;
 use super::Context;
 use crate::syntax::{self, Expr, ExprId, ExprKind, Lexer, TokenKind};
-use crate::text::SourceMap;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SignatureTrigger {
@@ -61,12 +60,11 @@ impl Context<'_> {
         let mut init_range = None;
         {
             let source = self.source();
-            let map = SourceMap::new(source);
             for symbol in &workspace.files[file].symbols {
                 if !symbol.is_value() {
                     continue;
                 }
-                let Some(end) = map.offset(symbol.range.end) else {
+                let Some(end) = symbol.declaration().map(|decl| decl.end) else {
                     continue;
                 };
                 if !(symbol.end..=end).contains(&offset) {

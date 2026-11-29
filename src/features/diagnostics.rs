@@ -1,7 +1,6 @@
 //! File diagnostics adapt query-local compiler/syntax rows to protocol items.
 use crate::analysis::query::Context;
 use crate::analysis::query::diagnostics;
-use crate::text::SourceMap;
 use crate::workspace;
 use serde_json::{Value, json};
 use tower_lsp::lsp_types::Range;
@@ -19,7 +18,10 @@ pub(super) fn execute(context: &mut Context<'_>) -> Result<Value, (i32, String)>
         return Ok(json!([]));
     }
     let rows = diagnostics::diagnostics(context)?;
-    let map = SourceMap::new(context.source());
+    if rows.is_empty() {
+        return Ok(json!([]));
+    }
+    let map = context.source_map();
     let uri = workspace::uri(context.file());
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {

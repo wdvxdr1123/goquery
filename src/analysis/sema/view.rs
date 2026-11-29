@@ -13,7 +13,6 @@ use crate::analysis::engine::resolve;
 use crate::analysis::engine::scope::tree::LocalBindingKind;
 use crate::analysis::engine::types::{Qualifier, TypeArena, TypeForm, TypeId};
 use crate::syntax;
-use crate::workspace::Workspace;
 
 use super::CallableView;
 use super::ty::{TypeAndValue, TypeInspector, TypeRef, TypeShape};
@@ -120,7 +119,6 @@ pub(crate) struct VisibleLocal<'a> {
 /// Lifetime-bound view into a checked function/declaration region plus disjoint
 /// mutable access to [`TypeArena`] and [`DeclTable`] for lazy presentation/resolution.
 pub(crate) struct RegionView<'r, 'a> {
-    pub(super) workspace: &'a Workspace,
     pub(super) file: &'a Path,
     pub(super) source: &'r str,
     pub(super) region: &'r RegionInfo<'a>,
@@ -132,7 +130,6 @@ pub(crate) struct RegionView<'r, 'a> {
 
 /// Lifetime-bound view over file-level declarations outside any checked region.
 pub(crate) struct PackageView<'r, 'a> {
-    pub(super) workspace: &'a Workspace,
     pub(super) file: &'a Path,
     pub(super) source: &'r str,
     pub(super) arena: &'r mut TypeArena<'a>,
@@ -426,7 +423,6 @@ impl<'r, 'a> RegionView<'r, 'a> {
 
     pub(crate) fn decl_type_shape(&mut self, decl: DeclId<'a>, constant: bool) -> TypeShape {
         decl_type_shape_impl(
-            self.workspace,
             self.file,
             self.source,
             self.arena,
@@ -526,7 +522,7 @@ impl<'r, 'a> RegionView<'r, 'a> {
             let header = if decl.file == self.file {
                 std::borrow::Cow::Borrowed(self.source.get(range.start..end)?)
             } else {
-                std::borrow::Cow::Owned(self.workspace.source_slice(decl.file, range.start..end)?)
+                std::borrow::Cow::Owned(self.arena.source_slice(decl.file, range.start..end)?)
             };
             let parsed = syntax::parse_signature(&header);
             self.arena
@@ -558,7 +554,6 @@ impl<'r, 'a> PackageView<'r, 'a> {
 
     pub(crate) fn decl_type_shape(&mut self, decl: DeclId<'a>, constant: bool) -> TypeShape {
         decl_type_shape_impl(
-            self.workspace,
             self.file,
             self.source,
             self.arena,
@@ -574,7 +569,6 @@ impl<'r, 'a> PackageView<'r, 'a> {
 }
 
 fn decl_type_shape_impl<'a>(
-    workspace: &'a Workspace,
     file: &'a Path,
     source: &str,
     arena: &mut TypeArena<'a>,
@@ -603,7 +597,7 @@ fn decl_type_shape_impl<'a>(
                 .get(decl_range.clone())
                 .map(std::borrow::Cow::Borrowed)
         } else {
-            workspace
+            arena
                 .source_slice(decl.file, decl_range.clone())
                 .map(std::borrow::Cow::Owned)
         };

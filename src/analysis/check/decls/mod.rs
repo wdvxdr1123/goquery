@@ -217,7 +217,6 @@ impl<'a> DeclResolver<'a> {
         arena: &mut TypeArena<'a>,
         decl: DeclId<'a>,
     ) -> Option<Operand> {
-        let workspace = arena.workspace();
         let declaration = decl.symbol.declaration()?;
         let end = decl
             .symbol
@@ -226,7 +225,7 @@ impl<'a> DeclResolver<'a> {
         if end.saturating_sub(declaration.start) > MAX_BYTES {
             return None;
         }
-        let header = workspace.source_slice(decl.file, declaration.start..end)?;
+        let header = arena.source_slice(decl.file, declaration.start..end)?;
         let signature = crate::syntax::parse_signature(&header);
         if !signature.diagnostics.is_empty() {
             return None;

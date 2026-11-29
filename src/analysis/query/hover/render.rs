@@ -765,7 +765,10 @@ pub(super) fn member(
         normalize_type(&view.type_text)
     };
     let base = member.owner.end;
-    let end = map.offset(member.owner.range.end).unwrap_or(source.len());
+    let end = member
+        .owner
+        .declaration()
+        .map_or(source.len(), |decl| decl.end);
     let declaration = source.get(base..end);
     let entries = declaration.map(crate::syntax::aggregate_members);
     let entry = match (&declaration, &entries) {

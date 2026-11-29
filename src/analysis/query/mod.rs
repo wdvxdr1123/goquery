@@ -24,6 +24,7 @@ pub(crate) use signatures::SignatureTrigger;
 pub(crate) use signatures::label::CallableSignature;
 mod source;
 use crate::analysis::sema::SemanticSession;
+use crate::text::{SourceMap, compute_line_starts};
 use crate::workspace::Workspace;
 use source::SourceView;
 use std::borrow::Cow;
@@ -31,72 +32,6 @@ use std::cell::OnceCell;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use tower_lsp::lsp_types::{Position, Range as LspRange};
-
-/// Request-local borrowed view over the active document's lazily computed line table.
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub(crate) struct DocumentMap<'a> {
-    source: &'a str,
-    lines: &'a [usize],
-}
-
-#[allow(dead_code)]
-impl<'a> DocumentMap<'a> {
-    pub(crate) fn position(&self, offset: usize) -> Position {
-        let line = self.lines.partition_point(|start| *start <= offset) - 1;
-        let character = self.source[self.lines[line]..offset].encode_utf16().count();
-        Position {
-            line: line as u32,
-            character: character as u32,
-        }
-    }
-
-    pub(crate) fn range(&self, start: usize, end: usize) -> LspRange {
-        LspRange {
-            start: self.position(start),
-            end: self.position(end),
-        }
-    }
-
-    pub(crate) fn source_range(&self, span: Range<usize>) -> SourceRange {
-        let start = self.position(span.start);
-        let end = self.position(span.end);
-        SourceRange::coordinates((start.line, start.character), (end.line, end.character))
-    }
-
-    pub(crate) fn offset(&self, position: Position) -> Option<usize> {
-        let start = *self.lines.get(position.line as usize)?;
-        utf16_offset(self.source, start, u64::from(position.character))
-    }
-
-    pub(crate) fn lines(&self) -> &'a [usize] {
-        self.lines
-    }
-}
-
-fn compute_line_starts(source: &str) -> Vec<usize> {
-    let mut lines = vec![0];
-    lines.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-    lines
-}
-
-fn utf16_offset(source: &str, start: usize, column: u64) -> Option<usize> {
-    let mut utf16 = 0;
-    for (byte, ch) in source.get(start..)?.char_indices() {
-        if utf16 == column {
-            return Some(start + byte);
-        }
-        if ch == '\n' {
-            return None;
-        }
-        utf16 += ch.len_utf16() as u64;
-        if utf16 > column {
-            return None;
-        }
-    }
-    (utf16 == column).then_some(source.len())
-}
 
 pub(crate) struct Document<'a> {
     file: &'a Path,
@@ -128,13 +63,9 @@ impl<'b, 'a> DocumentView<'b, 'a> {
         self.source
     }
 
-    #[allow(dead_code)]
-    pub(in crate::analysis::query) fn source_map(&self) -> DocumentMap<'b> {
+    pub(in crate::analysis::query) fn source_map(&self) -> SourceMap<'b> {
         let lines = self.lines.get_or_init(|| compute_line_starts(self.source));
-        DocumentMap {
-            source: self.source,
-            lines,
-        }
+        SourceMap::borrowed(self.source, lines)
     }
 
     pub(in crate::analysis::query) fn check_cancelled(&self) -> Result<(), (i32, String)> {
@@ -355,11 +286,10 @@ impl<'a> Context<'a> {
     pub(crate) fn source(&self) -> &str {
         self.view.source.text()
     }
-    #[allow(dead_code)]
-    pub(crate) fn source_map(&self) -> DocumentMap<'_> {
+    pub(crate) fn source_map(&self) -> SourceMap<'_> {
         let source = self.view.source.text();
         let lines = self.view.lines.get_or_init(|| compute_line_starts(source));
-        DocumentMap { source, lines }
+        SourceMap::borrowed(source, lines)
     }
     pub(crate) fn is_detached(&self) -> bool {
         self.workspace.is_detached(self.view.file)
@@ -461,7 +391,9 @@ mod tests {
         let (doc, _sema) = ctx.split();
         let doc_copy = doc;
         assert_eq!(doc_copy.source_map().lines().as_ptr(), first_lines_ptr);
-        assert!(doc_copy.source_map().source_range(0..eof) == SourceRange::new(&expected, 0..eof));
+        assert!(
+            SourceRange::new(&doc_copy.source_map(), 0..eof) == SourceRange::new(&expected, 0..eof)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

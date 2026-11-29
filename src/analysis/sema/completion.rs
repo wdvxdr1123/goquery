@@ -79,7 +79,7 @@ impl CompletionTypeView {
         let header = if form == TypeForm::Signature {
             if let Some((decl, _, _)) = arena.named_declaration(source) {
                 let span = decl.symbol.end..decl.symbol.declaration()?.end;
-                let source = arena.workspace().source_slice(decl.file, span)?;
+                let source = arena.source_slice(decl.file, span)?;
                 crate::analysis::engine::types::declaration_body(&source).map(str::to_owned)
             } else {
                 arena

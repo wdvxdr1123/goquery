@@ -29,7 +29,7 @@ impl<'a> Context<'a> {
                 let (file, range) = match target {
                     TypeDeclaration::Named(file, symbol) => (
                         Cow::Borrowed(file),
-                        SourceRange::indexed_selection(&symbol.selection),
+                        SourceRange::indexed_selection(&symbol.selection()),
                     ),
                     TypeDeclaration::Local(file, span) => (
                         Cow::Borrowed(file),

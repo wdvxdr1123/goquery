@@ -26,10 +26,9 @@ impl<'a, View> Context<'a, View> {
                     .or_else(|| {
                         stub.symbols.iter().find(|symbol| {
                             symbol.is_value()
-                                && map
-                                    .offset(symbol.range.start)
-                                    .zip(map.offset(symbol.range.end))
-                                    .is_some_and(|(start, end)| (start..end).contains(&span.start))
+                                && symbol
+                                    .declaration()
+                                    .is_some_and(|decl| decl.contains(&span.start))
                         })
                     })
                 else {

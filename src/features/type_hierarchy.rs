@@ -16,7 +16,8 @@ pub(super) fn item<View>(context: &mut Context<'_, View>, file: &Path, symbol: &
     } else {
         tower_lsp::lsp_types::SymbolKind::CLASS
     };
-    let mut item = json!({"name":symbol.name,"kind":kind,"detail":context.type_package(file),"uri":uri,"range":symbol.selection,"selectionRange":symbol.selection});
+    let selection = symbol.selection();
+    let mut item = json!({"name":symbol.name,"kind":kind,"detail":context.type_package(file),"uri":uri,"range":selection,"selectionRange":selection});
     if let Some(origin) = context.hierarchy_view_origin(file) {
         item["data"] = json!({"viewUri":workspace::uri(origin)});
     }

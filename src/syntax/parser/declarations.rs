@@ -8,21 +8,50 @@ use crate::syntax::token::{Token, TokenKind};
 use std::iter::Peekable;
 
 pub fn stub(source: &str) -> Stub {
+    stub_with_identifiers(source, |_| {})
+}
+
+/// Extract declaration stubs while visiting every `TokenKind::Ident` spelling
+/// in the same single lexical pass (including skipped bodies).
+pub(crate) fn stub_with_identifiers(source: &str, on_ident: impl FnMut(&[u8])) -> Stub {
     Parser {
         source,
-        tokens: Lexer::new(source).peekable(),
+        tokens: IdentTap {
+            lexer: Lexer::new(source),
+            source,
+            on_ident,
+        }
+        .peekable(),
         result: Stub::default(),
     }
     .parse()
 }
 
-struct Parser<'a> {
+struct IdentTap<'a, F> {
+    lexer: Lexer<'a>,
     source: &'a str,
-    tokens: Peekable<Lexer<'a>>,
+    on_ident: F,
+}
+
+impl<F: FnMut(&[u8])> Iterator for IdentTap<'_, F> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        let token = self.lexer.next()?;
+        if token.kind == TokenKind::Ident {
+            (self.on_ident)(self.source[token.span.clone()].as_bytes());
+        }
+        Some(token)
+    }
+}
+
+struct Parser<'a, I: Iterator<Item = Token>> {
+    source: &'a str,
+    tokens: Peekable<I>,
     result: Stub,
 }
 
-impl Parser<'_> {
+impl<I: Iterator<Item = Token>> Parser<'_, I> {
     fn spelling(&self, token: &Token) -> &str {
         &self.source[token.span.clone()]
     }

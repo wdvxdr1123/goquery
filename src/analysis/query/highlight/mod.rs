@@ -152,7 +152,6 @@ impl<'a> Context<'a> {
             }
         }
 
-        let map = SourceMap::new(source);
         let mut functions = Vec::new();
         let mut collector = BodyCollector {
             source,
@@ -182,7 +181,7 @@ impl<'a> Context<'a> {
             let slice = &mut candidates[lo..hi];
             collector.visit_region(view, offset, slice);
             for candidate in slice {
-                resolve_region_candidate(workspace, interned_file, source, &map, view, candidate);
+                resolve_region_candidate(workspace, interned_file, source, view, candidate);
             }
         };
 
@@ -310,6 +309,7 @@ impl<'a> Context<'a> {
                 start.elapsed()
             );
         }
+        let map = doc.source_map();
         Ok(finish_rows(&map, rows))
     }
 }
@@ -438,13 +438,12 @@ fn resolve_region_candidate<'a>(
     workspace: &'a Workspace,
     file: &'a Path,
     source: &str,
-    map: &SourceMap<'_>,
     view: &RegionView<'_, 'a>,
     candidate: &mut Candidate<'a>,
 ) {
     let key = [candidate.span.start as u32, candidate.span.end as u32];
     if let Some(member) =
-        navigation::member_declaration_target(workspace, file, source, &candidate.span, map)
+        navigation::member_declaration_target(workspace, file, source, &candidate.span)
         && member.embedded
     {
         candidate.obj = Some(SemanticObject::Field(MemberDeclId {

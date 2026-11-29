@@ -39,7 +39,7 @@ impl<'a, View> Context<'a, View> {
             .symbols
             .iter()
             .find(|symbol| {
-                let range = symbol.selection;
+                let range = symbol.selection();
                 symbol.is_type()
                     && name == Some(symbol.name.as_str())
                     && selection

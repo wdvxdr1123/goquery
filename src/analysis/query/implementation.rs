@@ -14,7 +14,6 @@ use crate::analysis::sema::{
 };
 use crate::index::{IndexedSymbol as Symbol, SymbolKind};
 use crate::syntax::MemberKind;
-use crate::text::SourceMap;
 use crate::workspace::Workspace;
 use std::path::Path;
 
@@ -77,16 +76,11 @@ impl<'a> Context<'a> {
             .find(|symbol| symbol.start == selection.start && symbol.end == selection.end)
         {
             classify_symbol(self.workspace, file, symbol)?
-        } else if let Some(member) = super::navigation::member_declaration_target(
-            self.workspace,
-            file,
-            source,
-            &selection,
-            &SourceMap::new(source),
-        )
-        // Implementation queries on an embedding follow its written type;
-        // highlight queries use the implicit field declaration instead.
-        .filter(|member| !member.embedded)
+        } else if let Some(member) =
+            super::navigation::member_declaration_target(self.workspace, file, source, &selection)
+                // Implementation queries on an embedding follow its written type;
+                // highlight queries use the implicit field declaration instead.
+                .filter(|member| !member.embedded)
         {
             classify_member(member)?
         } else {
@@ -190,7 +184,7 @@ impl<'a> Context<'a> {
         match object {
             SemanticObject::Method(MethodOrigin::Concrete(decl)) => Some(SourceLocation {
                 file: decl.file,
-                range: SourceRange::indexed_selection(&decl.symbol.selection),
+                range: SourceRange::indexed_selection(&decl.symbol.selection()),
             }),
             SemanticObject::Method(MethodOrigin::Interface(member)) => Some(SourceLocation {
                 file: member.file,
@@ -204,7 +198,7 @@ impl<'a> Context<'a> {
 fn declaration_location(target: SymbolTarget<'_>) -> SourceLocation<'_> {
     SourceLocation {
         file: target.file,
-        range: SourceRange::indexed_selection(&target.symbol.selection),
+        range: SourceRange::indexed_selection(&target.symbol.selection()),
     }
 }
 

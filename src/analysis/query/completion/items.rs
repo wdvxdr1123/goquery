@@ -10,11 +10,9 @@ use crate::analysis::query::DocumentView;
 use crate::analysis::query::completion::SignatureSource;
 use crate::analysis::sema::SemanticSession;
 use crate::syntax::TokenKind;
-use crate::text::SourceMap;
 
 pub(super) struct PresentationContext<'a, 'workspace> {
     pub(super) doc: DocumentView<'a, 'workspace>,
-    pub(super) map: &'a SourceMap<'a>,
     pub(super) calls: bool,
 }
 
@@ -56,14 +54,6 @@ pub(super) fn project<'a, 'workspace>(
         } else {
             storage.as_deref()
         };
-        let owned_map = source
-            .filter(|_| needs_source && origin != Some(file))
-            .map(SourceMap::new);
-        let map = if origin == Some(file) {
-            Some(context.map)
-        } else {
-            owned_map.as_ref()
-        };
         let mut owner = None;
         let mut declaration = "";
         let mut entries = Vec::new();
@@ -75,24 +65,20 @@ pub(super) fn project<'a, 'workspace>(
                     && owner != Some(description.owner.start)
                 {
                     declaration = source
-                        .zip(map.as_ref())
-                        .and_then(|(source, map)| {
-                            source.get(
-                                description.owner.end..map.offset(description.owner.range.end)?,
-                            )
+                        .and_then(|source| {
+                            source.get(description.owner.end..description.owner.declaration()?.end)
                         })
                         .filter(|declaration| declaration.len() <= 16 * 1024)
                         .unwrap_or("");
                     entries = aggregate_members(declaration);
                     owner = Some(description.owner.start);
                 }
-                member_presentation(member, view.as_ref(), source, map, declaration, &entries)
+                member_presentation(member, view.as_ref(), source, declaration, &entries)
             } else if let Candidate::Symbol(origin, symbol) = candidate {
-                let location = source.zip(map).map(|(source, map)| SignatureSource {
+                let location = source.map(|source| SignatureSource {
                     file,
                     origin,
                     source,
-                    map,
                 });
                 symbol_completion(context.doc, sema, origin, symbol, location.as_ref())
             } else if let Candidate::Local(local) = candidate {
@@ -101,27 +87,20 @@ pub(super) fn project<'a, 'workspace>(
                 None
             };
             if let Some(item) = candidate_item(label, candidate, context, sema, presentation) {
-                if render_documentation.is_some()
-                    && let Some(map) = map
-                {
+                if render_documentation.is_some() && source.is_some() {
                     let target = match candidate {
-                        Candidate::Symbol(_, symbol) => map
-                            .offset(symbol.range.start)
-                            .zip(map.offset(symbol.range.end))
-                            .map(|(start, end)| Target {
-                                start,
-                                end,
-                                trailing: !symbol.is_callable(),
-                            }),
+                        Candidate::Symbol(_, symbol) => symbol.declaration().map(|decl| Target {
+                            start: decl.start,
+                            end: decl.end,
+                            trailing: !symbol.is_callable(),
+                        }),
                         Candidate::Member(member, _) if member.method.is_some() => {
                             member.method.and_then(|(_, symbol)| {
-                                map.offset(symbol.range.start)
-                                    .zip(map.offset(symbol.range.end))
-                                    .map(|(start, end)| Target {
-                                        start,
-                                        end,
-                                        trailing: false,
-                                    })
+                                symbol.declaration().map(|decl| Target {
+                                    start: decl.start,
+                                    end: decl.end,
+                                    trailing: false,
+                                })
                             })
                         }
                         Candidate::Member(member, _) => member.declaration.and_then(|member| {

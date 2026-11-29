@@ -1,22 +1,48 @@
 use serde_json::Value;
+use std::borrow::Cow;
 use tower_lsp::lsp_types::{Position, Range};
 
+/// Computes UTF-8 byte offsets for the start of each line in `source`.
+pub(crate) fn compute_line_starts(source: &str) -> Vec<usize> {
+    let mut lines = vec![0];
+    lines.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
+    lines
+}
+
 /// Query-local line starts. Closed-file indexes retain only compact positions.
+#[derive(Clone)]
 pub struct SourceMap<'source> {
     source: &'source str,
-    lines: Vec<usize>,
+    lines: Cow<'source, [usize]>,
 }
 
 impl<'source> SourceMap<'source> {
     pub fn new(source: &'source str) -> Self {
-        let mut lines = vec![0];
-        lines.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-        Self { source, lines }
+        Self {
+            source,
+            lines: Cow::Owned(compute_line_starts(source)),
+        }
+    }
+
+    pub(crate) fn borrowed(source: &'source str, lines: &'source [usize]) -> Self {
+        Self {
+            source,
+            lines: Cow::Borrowed(lines),
+        }
+    }
+
+    pub(crate) fn lines(&self) -> &[usize] {
+        &self.lines
     }
 
     pub fn position(&self, offset: usize) -> Position {
         let line = self.lines.partition_point(|start| *start <= offset) - 1;
-        let character = self.source[self.lines[line]..offset].encode_utf16().count();
+        let slice = &self.source[self.lines[line]..offset];
+        let character = if slice.is_ascii() {
+            slice.len()
+        } else {
+            slice.encode_utf16().count()
+        };
         Position {
             line: line as u32,
             character: character as u32,
@@ -48,18 +74,34 @@ pub fn offset(source: &str, pos: &Value) -> Option<usize> {
 }
 
 fn utf16_offset(source: &str, start: usize, column: u64) -> Option<usize> {
-    let mut utf16 = 0;
-    for (byte, ch) in source.get(start..)?.char_indices() {
-        if utf16 == column {
-            return Some(start + byte);
+    let rest = source.get(start..)?;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i as u64 == column {
+            return Some(start + i);
         }
-        if ch == '\n' {
+        let b = bytes[i];
+        if b == b'\n' {
             return None;
         }
-        utf16 += ch.len_utf16() as u64;
-        if utf16 > column {
-            return None;
+        if b >= 0x80 {
+            let mut utf16 = i as u64;
+            for (byte, ch) in rest[i..].char_indices() {
+                if utf16 == column {
+                    return Some(start + i + byte);
+                }
+                if ch == '\n' {
+                    return None;
+                }
+                utf16 += ch.len_utf16() as u64;
+                if utf16 > column {
+                    return None;
+                }
+            }
+            return (utf16 == column).then_some(source.len());
         }
+        i += 1;
     }
-    (utf16 == column).then_some(source.len())
+    (i as u64 == column).then_some(source.len())
 }

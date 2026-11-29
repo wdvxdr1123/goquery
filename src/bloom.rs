@@ -20,7 +20,7 @@ impl Fingerprint {
 
 /// Three probes into a power-of-two number of 64-bit words.
 /// The default filter occupies 256 bytes; `BloomFilter<1>` occupies eight.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BloomFilter<const WORDS: usize = 32> {
     words: [u64; WORDS],
 }

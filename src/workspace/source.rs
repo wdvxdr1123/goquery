@@ -74,6 +74,24 @@ impl Workspace {
         Self::read_source_with_limit(file, index::MAX_FILE_BYTES)
     }
 
+    /// Reads a closed source file and captures its [`index::DiskStamp`] from
+    /// the same file handle, avoiding a second `stat` syscall during indexing.
+    pub(super) fn read_source_with_stamp(file: &Path) -> Option<(String, index::DiskStamp)> {
+        let handle = fs::File::open(file).ok()?;
+        let metadata = handle.metadata().ok()?;
+        let length = metadata.len();
+        if length > index::MAX_FILE_BYTES {
+            return None;
+        }
+        let stamp = index::DiskStamp::from_metadata(&metadata);
+        let mut source = String::with_capacity(length as usize);
+        handle
+            .take(index::MAX_FILE_BYTES + 1)
+            .read_to_string(&mut source)
+            .ok()?;
+        (source.len() as u64 <= index::MAX_FILE_BYTES).then_some((source, stamp))
+    }
+
     fn read_source_with_limit(file: &Path, limit: u64) -> Option<String> {
         let handle = fs::File::open(file).ok()?;
         let length = handle.metadata().ok()?.len();

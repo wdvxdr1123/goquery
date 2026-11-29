@@ -20,7 +20,6 @@ use super::navigation::Target;
 use super::{Context, SourceRange};
 use crate::analysis::sema::RecordMask;
 use crate::syntax::{Lexer, TokenKind};
-use crate::text::SourceMap;
 use std::ops::Range;
 use std::path::Path;
 
@@ -52,7 +51,7 @@ pub(crate) fn execute(
         let Some(span) = identifier_at(source, offset) else {
             return Ok(None);
         };
-        let map = SourceMap::new(source);
+        let map = context.source_map();
         let range = SourceRange::new(&map, span.clone());
         (span, range)
     };
