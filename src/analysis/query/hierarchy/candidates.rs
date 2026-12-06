@@ -41,16 +41,11 @@ impl<'a> PackageReachability<'a> {
             return None;
         }
         let needed_mask = if mask_enabled {
-            let full = if required.len() == 64 {
-                u64::MAX
-            } else {
-                (1u64 << required.len()) - 1
-            };
-            if let Some(pos) = required.iter().position(|name| *name == "Error") {
-                full & !(1u64 << pos)
-            } else {
-                full
-            }
+            let full = full_mask(required.len());
+            required
+                .iter()
+                .position(|name| *name == "Error")
+                .map_or(full, |pos| full & !(1u64 << pos))
         } else if required.contains(&"Error") {
             required_bitmask & !TypeInfo::method_name_bit("Error")
         } else {
@@ -282,17 +277,6 @@ pub(super) struct Candidates<'a> {
     imported_declarations: FxHashMap<(&'a str, &'a str), ResolvedDecl<'a>>,
     /// Memo for `view.declared_package_name` keyed by import path.
     import_pkg_names: FxHashMap<&'a str, Option<&'a str>>,
-    pub(super) coverage_calls: usize,
-    pub(super) coverage_unknowns: usize,
-    pub(super) resolution_calls: usize,
-    pub(super) resolution_hits: usize,
-    pub(super) underlying_calls: usize,
-    pub(super) declaration_calls: usize,
-    pub(super) qualified_fast: usize,
-    pub(super) qualified_slow: usize,
-    pub(super) unqualified_fast: usize,
-    pub(super) unqualified_slow: usize,
-    pub(super) inventories: usize,
 }
 
 struct PackageInventory<'a> {
@@ -326,17 +310,6 @@ impl<'a> Candidates<'a> {
             pkg_declarations: FxHashMap::default(),
             imported_declarations: FxHashMap::default(),
             import_pkg_names: FxHashMap::default(),
-            coverage_calls: 0,
-            coverage_unknowns: 0,
-            resolution_calls: 0,
-            resolution_hits: 0,
-            underlying_calls: 0,
-            declaration_calls: 0,
-            qualified_fast: 0,
-            qualified_slow: 0,
-            unqualified_fast: 0,
-            unqualified_slow: 0,
-            inventories: 0,
         }
     }
 
@@ -544,7 +517,6 @@ impl<'a> Candidates<'a> {
                 masks: FxHashMap::default(),
                 methods: FxHashMap::default(),
             };
-            self.inventories += 1;
             for (path, symbol) in self.view.package_symbols(file) {
                 let Some(receiver) = &symbol.receiver else {
                     continue;
@@ -606,73 +578,53 @@ impl<'a> Candidates<'a> {
         file: &'a Path,
         name: &'a str,
     ) -> Option<(&'a PathBuf, &'a Symbol)> {
-        if let Some(cached) = self.declarations.get(&(file, name)) {
-            self.resolution_hits += 1;
-            return *cached;
+        if let Some(&cached) = self.declarations.get(&(file, name)) {
+            return cached;
         }
         if let Some((alias, member)) = name.split_once('.') {
-            if let Some(import_path) = self.resolve_import_path(workspace, file, alias) {
-                let is_test_self = is_external_test_file(
-                    file,
-                    workspace
+            let cache_key = self
+                .resolve_import_path(workspace, file, alias)
+                .filter(|&import_path| {
+                    let pkg = workspace
                         .files
                         .get(file)
-                        .map_or("", |stub| stub.package.as_str()),
-                ) && workspace.import_path(file).as_deref() == Some(import_path);
-                if !is_test_self {
-                    if let Some(&cached) = self.imported_declarations.get(&(import_path, member)) {
-                        self.resolution_hits += 1;
-                        self.qualified_fast += 1;
-                        return cached;
-                    }
-                    self.resolution_calls += 1;
-                    self.declaration_calls += 1;
-                    self.qualified_slow += 1;
-                    let resolved = self.view.resolve_type_declaration(file, name);
-                    if self.imported_declarations.len() < 16_384 {
-                        self.imported_declarations
-                            .insert((import_path, member), resolved);
-                    }
-                    if self.declarations.len() < 16_384 {
-                        self.declarations.insert((file, name), resolved);
-                    }
-                    return resolved;
-                }
-            }
-            self.resolution_calls += 1;
-            self.declaration_calls += 1;
-            self.qualified_slow += 1;
-            let resolved = self.view.resolve_type_declaration(file, name);
-            if self.declarations.len() < 16_384 {
-                self.declarations.insert((file, name), resolved);
-            }
-            return resolved;
-        }
-        if let Some(stub) = workspace.files.get(file)
-            && !stub.imports.iter().any(|import| import.is_dot())
-        {
-            let pkg_key = (file.parent(), stub.package.as_str(), name);
-            if let Some(&cached) = self.pkg_declarations.get(&pkg_key) {
-                self.resolution_hits += 1;
-                self.unqualified_fast += 1;
+                        .map_or("", |stub| stub.package.as_str());
+                    !(is_external_test_file(file, pkg)
+                        && workspace.import_path(file).as_deref() == Some(import_path))
+                })
+                .map(|import_path| (import_path, member));
+            if let Some(key) = cache_key
+                && let Some(&cached) = self.imported_declarations.get(&key)
+            {
                 return cached;
             }
-            self.resolution_calls += 1;
-            self.declaration_calls += 1;
-            self.unqualified_slow += 1;
             let resolved = self.view.resolve_type_declaration(file, name);
-            if self.pkg_declarations.len() < 16_384 {
-                self.pkg_declarations.insert(pkg_key, resolved);
+            if let Some(key) = cache_key
+                && self.imported_declarations.len() < 16_384
+            {
+                self.imported_declarations.insert(key, resolved);
             }
             if self.declarations.len() < 16_384 {
                 self.declarations.insert((file, name), resolved);
             }
             return resolved;
         }
-        self.resolution_calls += 1;
-        self.declaration_calls += 1;
-        self.unqualified_slow += 1;
+        let pkg_key = workspace
+            .files
+            .get(file)
+            .filter(|stub| !stub.imports.iter().any(|import| import.is_dot()))
+            .map(|stub| (file.parent(), stub.package.as_str(), name));
+        if let Some(key) = pkg_key
+            && let Some(&cached) = self.pkg_declarations.get(&key)
+        {
+            return cached;
+        }
         let resolved = self.view.resolve_type_declaration(file, name);
+        if let Some(key) = pkg_key
+            && self.pkg_declarations.len() < 16_384
+        {
+            self.pkg_declarations.insert(key, resolved);
+        }
         if self.declarations.len() < 16_384 {
             self.declarations.insert((file, name), resolved);
         }
@@ -910,7 +862,6 @@ impl<'a> Candidates<'a> {
         if let Some(value) = self.coverage_memo.get(&key) {
             return *value;
         }
-        self.coverage_calls += 1;
         if !self.coverage_active.insert(key) {
             return None;
         }
@@ -924,9 +875,6 @@ impl<'a> Candidates<'a> {
             shadows_complete,
         );
         self.coverage_active.remove(&key);
-        if value.is_none() {
-            self.coverage_unknowns += 1;
-        }
         if self.coverage_memo.len() < 32_768 {
             self.coverage_memo.insert(key, value);
         }
@@ -1027,11 +975,7 @@ impl<'a> Candidates<'a> {
         let Some(info) = &owner.type_info else {
             return None;
         };
-        let full = if required.len() == 64 {
-            u64::MAX
-        } else {
-            (1u64 << required.len()) - 1
-        };
+        let full = full_mask(required.len());
         let package = workspace.files.get(file)?.package.as_str();
         if self.is_alias_unknown(file, package) {
             return None;
@@ -1135,15 +1079,35 @@ impl<'a> Candidates<'a> {
         Some(coverage)
     }
 
-    /// Fallback narrowing when the global receiver-owner index overflows: a
-    /// positive is proved from the candidate package's own method declarations
-    /// and metadata embeddings, so no complete owner inventory is required.
     pub(super) fn may_match_ordinary(
         &mut self,
         workspace: &'a Workspace,
         file: &'a Path,
         owner: &'a Symbol,
         required: &[&str],
+    ) -> bool {
+        self.may_match_inner(workspace, file, owner, required, true)
+    }
+
+    /// A positive result is only a candidate. A negative result requires a
+    /// complete inventory at every reachable declaration; unknowns stay positive.
+    pub(super) fn may_match(
+        &mut self,
+        workspace: &'a Workspace,
+        file: &'a Path,
+        owner: &'a Symbol,
+        required: &[&str],
+    ) -> bool {
+        self.may_match_inner(workspace, file, owner, required, false)
+    }
+
+    fn may_match_inner(
+        &mut self,
+        workspace: &'a Workspace,
+        file: &'a Path,
+        owner: &'a Symbol,
+        required: &[&str],
+        ordinary: bool,
     ) -> bool {
         let mut pending = vec![(file, owner)];
         let mut seen = FxHashSet::default();
@@ -1158,12 +1122,17 @@ impl<'a> Candidates<'a> {
             if self.is_alias_unknown(file, package) {
                 return true;
             }
-            let own_match = if let Some(mask) = self.restricted_mask(file, package, &owner.name) {
-                mask != 0
+            let own_match = if ordinary {
+                if let Some(mask) = self.restricted_mask(file, package, &owner.name) {
+                    mask != 0
+                } else {
+                    self.matching
+                        .contains(&(file.parent(), package, owner.name.as_str()))
+                        || declares_required(self.view, file, &owner.name, required)
+                }
             } else {
                 self.matching
                     .contains(&(file.parent(), package, owner.name.as_str()))
-                    || declares_required(self.view, file, &owner.name, required)
             };
             if own_match {
                 return true;
@@ -1194,7 +1163,12 @@ impl<'a> Candidates<'a> {
                 let Some(name) = locals::named_type(name) else {
                     return true;
                 };
-                if let Some((origin, target)) = self.view.resolve_type_declaration(file, &name) {
+                let resolved = if ordinary {
+                    self.view.resolve_type_declaration(file, &name)
+                } else {
+                    crate::analysis::resolve::resolve_type_declaration(workspace, file, &name)
+                };
+                if let Some((origin, target)) = resolved {
                     pending.push((origin.as_path(), target));
                     if pending.len() > 4096 {
                         return true;
@@ -1213,126 +1187,28 @@ impl<'a> Candidates<'a> {
         }
         false
     }
+}
 
-    /// A positive result is only a candidate. A negative result requires a
-    /// complete inventory at every reachable declaration; unknowns stay positive.
-    pub(super) fn may_match(
-        &mut self,
-        workspace: &'a Workspace,
-        file: &'a Path,
-        owner: &'a Symbol,
-        required: &[&str],
-    ) -> bool {
-        let mut pending = vec![(file, owner)];
-        let mut seen = FxHashSet::default();
-        while let Some((file, owner)) = pending.pop() {
-            if self.absent.contains(&(file, owner.start)) || !seen.insert((file, owner.start)) {
-                continue;
-            }
-            if seen.len() > 4096 {
-                return true;
-            }
-            let package = workspace.files[file].package.as_str();
-            if self.is_alias_unknown(file, package)
-                || self
-                    .matching
-                    .contains(&(file.parent(), package, owner.name.as_str()))
-            {
-                return true;
-            }
-            let Some(info) = &owner.type_info else {
-                return true;
-            };
-            if info.is_interface()
-                && info
-                    .members
-                    .iter()
-                    .any(|name| required.contains(&name.as_str()))
-            {
-                return true;
-            }
-            if !info.embeddings_complete {
-                return true;
-            }
-            for name in info
-                .target
-                .iter()
-                .map(|target| target.name.as_str())
-                .chain(info.embedded.iter().map(crate::syntax::CompactStr::as_str))
-            {
-                // Generic bindings and opaque type spellings cannot establish
-                // a negative proof from declaration identities alone.
-                if name.contains('[') || info.target.as_ref().is_some_and(|target| target.generic) {
-                    return true;
-                }
-                let Some(name) = locals::named_type(name) else {
-                    return true;
-                };
-                if let Some((origin, target)) =
-                    crate::analysis::resolve::resolve_type_declaration(workspace, file, &name)
-                {
-                    pending.push((origin.as_path(), target));
-                    if pending.len() > 4096 {
-                        return true;
-                    }
-                } else if name == "error" || !builtin(&name) {
-                    return true;
-                }
-            }
-        }
-        // Reuse only proved negatives, and discard them with this request.
-        for identity in seen {
-            if self.absent.len() == 16_384 {
-                break;
-            }
-            self.absent.insert(identity);
-        }
-        false
+fn full_mask(len: usize) -> u64 {
+    if len >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
     }
 }
 
 /// Method names contributed by an unshadowed predeclared type spelling.
 fn predeclared_mask(name: &str, required: &[&str]) -> Option<u64> {
     if name == "error" {
-        return Some(mask_names(&["Error"], required));
+        return Some(
+            required
+                .iter()
+                .position(|r| *r == "Error")
+                .filter(|&bit| bit < 64)
+                .map_or(0, |bit| 1u64 << bit),
+        );
     }
-    if matches!(name, "any" | "comparable") {
-        return Some(0);
-    }
-    const BASIC: &[&str] = &[
-        "bool",
-        "byte",
-        "rune",
-        "string",
-        "int",
-        "int8",
-        "int16",
-        "int32",
-        "int64",
-        "uint",
-        "uint8",
-        "uint16",
-        "uint32",
-        "uint64",
-        "uintptr",
-        "float32",
-        "float64",
-        "complex64",
-        "complex128",
-    ];
-    BASIC.contains(&name).then_some(0)
-}
-
-fn mask_names(names: &[&str], required: &[&str]) -> u64 {
-    let mut mask = 0u64;
-    for name in names {
-        if let Some(bit) = required.iter().position(|required| required == name)
-            && bit < 64
-        {
-            mask |= 1u64 << bit;
-        }
-    }
-    mask
+    builtin(name).then_some(0)
 }
 
 /// Bits of the required method names present in the declaration inventory.
@@ -1406,11 +1282,7 @@ fn named_root_candidate(spelling: &str) -> Option<&str> {
 }
 
 fn name_mask(names: &[crate::syntax::CompactStr], required: &[&str]) -> u64 {
-    let full = if required.len() >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << required.len()) - 1
-    };
+    let full = full_mask(required.len());
     let mut mask = 0u64;
     for name in names {
         if let Some(bit) = required
@@ -1513,55 +1385,8 @@ mod tests {
     use crate::analysis::query::Context;
     use crate::fxhash::FxHashSet;
     use crate::syntax::TypeInfo;
-    use crate::workspace::{self, Workspace};
-    use serde_json::json;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempMod {
-        root: PathBuf,
-    }
-
-    impl TempMod {
-        fn new(label: &str, files: &[(&str, &str)]) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
-                "goquery-impl-pruning-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            for (rel, content) in files {
-                let path = root.join(rel);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).unwrap();
-                }
-                std::fs::write(path, content).unwrap();
-            }
-            Self { root }
-        }
-
-        fn workspace(&self) -> Workspace {
-            let mut ws = Workspace::default();
-            ws.initialize(&json!({
-                "rootUri": workspace::uri(&self.root),
-                "initializationOptions": {
-                    "goroot": "",
-                    "fileWatch": false,
-                }
-            }))
-            .unwrap();
-            ws
-        }
-    }
-
-    impl Drop for TempMod {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::workspace::{TempMod, Workspace};
+    use std::path::Path;
 
     fn find_file<'a>(ws: &'a Workspace, suffix: &str) -> &'a Path {
         ws.files

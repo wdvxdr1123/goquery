@@ -1,5 +1,5 @@
 //! Complete bounded struct fields, shared by identity, substitution and relations.
-use super::lower::ConstExprEval;
+use super::lower::TypeLowerCtx;
 use super::{
     CheckOutcome, MAX_BYTES, MAX_DEPTH, PromotionIndices, Selection, SelectionKind, Tags, Ty,
     TypeArena, TypeId, UnknownReason,
@@ -19,51 +19,60 @@ pub(super) struct Field {
     pub(super) selection: [u32; 2],
 }
 
+pub(super) fn field_selection<'a>(
+    recv: TypeId,
+    file: &'a Path,
+    owner: Option<&'a crate::index::IndexedSymbol>,
+    field: &Field,
+    indices: PromotionIndices,
+    indirect: bool,
+) -> Selection<'a> {
+    Selection {
+        kind: SelectionKind::FieldVal,
+        recv,
+        obj: ObjectRef::Field(MemberDeclId {
+            file,
+            owner,
+            selection: field.selection,
+            embedded: field.embedded,
+            builtin: false,
+        }),
+        ty: field.ty,
+        indices,
+        indirect,
+    }
+}
+
 impl<'a> TypeArena<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_struct_fields_checked(
         &mut self,
-        origin: &Path,
-        source: &str,
-        parsed: &TypeSyntax,
+        ctx: &mut TypeLowerCtx<'_, '_, 'a>,
         fields_range: Range<u32>,
-        file_offset: Option<usize>,
-        environment: &[(&str, TypeId)],
-        const_eval: ConstExprEval<'_, 'a>,
         depth: usize,
     ) -> CheckOutcome<TypeId> {
         if depth >= MAX_DEPTH {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         }
-        let Some(origin) = self
-            .workspace
-            .files
-            .get_key_value(origin)
-            .map(|(p, _)| p.as_path())
-        else {
+        let Some(origin) = self.workspace_origin(ctx.origin) else {
             return CheckOutcome::Unknown(UnknownReason::MissingMetadata);
         };
         let mut fields = Vec::new();
         let mut bytes = 0;
-        for field in parsed.struct_fields(fields_range) {
+        for field in ctx.parsed.struct_fields(fields_range) {
             if fields.len() >= self.active_node_limit() {
                 return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
             }
             if field.embedded
-                && self.is_embedded_env_type_param(source, parsed, field.ty, environment)
+                && self.is_embedded_env_type_param(
+                    ctx.source,
+                    ctx.parsed,
+                    field.ty,
+                    ctx.environment,
+                )
             {
                 return CheckOutcome::Unknown(UnknownReason::Unsupported);
             }
-            let ty = match self.lower_type_tree_node(
-                origin,
-                source,
-                parsed,
-                field.ty,
-                file_offset,
-                environment,
-                const_eval,
-                depth + 1,
-            ) {
+            let ty = match self.lower_type_tree_node(ctx, field.ty, depth + 1) {
                 CheckOutcome::Ok(ty) => ty,
                 CheckOutcome::Invalid(()) => {
                     return CheckOutcome::Unknown(UnknownReason::Unsupported);
@@ -74,7 +83,7 @@ impl<'a> TypeArena<'a> {
                 return CheckOutcome::Unknown(UnknownReason::Unsupported);
             };
             let name_range = name_span.start as usize..name_span.end as usize;
-            let Some(name) = source.get(name_range.clone()) else {
+            let Some(name) = ctx.source.get(name_range.clone()) else {
                 return CheckOutcome::Unknown(UnknownReason::SyntaxError);
             };
             if name != "_" && fields.iter().any(|existing: &Field| existing.name == name) {
@@ -96,7 +105,7 @@ impl<'a> TypeArena<'a> {
                 }
             }
             let raw_tag = match &field.tag {
-                Some(span) => match source.get(span.start as usize..span.end as usize) {
+                Some(span) => match ctx.source.get(span.start as usize..span.end as usize) {
                     Some(text) => Some(text),
                     None => return CheckOutcome::Unknown(UnknownReason::SyntaxError),
                 },
@@ -115,7 +124,8 @@ impl<'a> TypeArena<'a> {
                 None => Vec::new(),
             };
             bytes += name.len() + tag.len();
-            let selection = file_offset
+            let selection = ctx
+                .file_offset
                 .and_then(|base| {
                     Some([
                         u32::try_from(base + name_range.start).ok()?,
@@ -298,20 +308,10 @@ impl<'a> TypeArena<'a> {
         }
         for (ordinal, field) in self.fields_slice(root, fields)?.iter().enumerate() {
             if field.name == name {
-                return Some(Selection {
-                    kind: SelectionKind::FieldVal,
-                    recv: target,
-                    obj: ObjectRef::Field(MemberDeclId {
-                        file: origin,
-                        owner,
-                        selection: field.selection,
-                        embedded: field.embedded,
-                        builtin: false,
-                    }),
-                    ty: field.ty,
-                    indices: PromotionIndices::from_slice(&[u16::try_from(ordinal).ok()?])?,
-                    indirect: false,
-                });
+                let indices = PromotionIndices::from_slice(&[u16::try_from(ordinal).ok()?])?;
+                return Some(field_selection(
+                    target, origin, owner, field, indices, false,
+                ));
             }
         }
         None
@@ -370,22 +370,10 @@ impl<'a> TypeArena<'a> {
             if names > MAX_BYTES {
                 return None;
             }
+            let indices = PromotionIndices::from_slice(&[u16::try_from(ordinal).ok()?])?;
             result.push((
                 field.name.clone(),
-                Selection {
-                    kind: SelectionKind::FieldVal,
-                    recv: target,
-                    obj: ObjectRef::Field(MemberDeclId {
-                        file: origin,
-                        owner,
-                        selection: field.selection,
-                        embedded: field.embedded,
-                        builtin: false,
-                    }),
-                    ty: field.ty,
-                    indices: PromotionIndices::from_slice(&[u16::try_from(ordinal).ok()?])?,
-                    indirect: false,
-                },
+                field_selection(target, origin, owner, field, indices, false),
             ));
         }
         Some(result)

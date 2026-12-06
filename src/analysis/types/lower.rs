@@ -28,7 +28,33 @@ pub(super) fn default_const_eval<'a>(
     )
 }
 
+/// Shared context for single-pass [`TypeSyntax`] lowering.
+pub(super) struct TypeLowerCtx<'c, 'e, 'a> {
+    pub(super) origin: &'c Path,
+    pub(super) source: &'c str,
+    pub(super) parsed: &'c TypeSyntax,
+    pub(super) file_offset: Option<usize>,
+    pub(super) environment: &'c [(&'c str, TypeId)],
+    pub(super) const_eval: ConstExprEval<'e, 'a>,
+}
+
+macro_rules! try_lower {
+    ($expr:expr) => {
+        match $expr {
+            CheckOutcome::Ok(val) => val,
+            other => return other,
+        }
+    };
+}
+
 impl<'a> TypeArena<'a> {
+    pub(super) fn workspace_origin(&self, origin: &Path) -> Option<&'a Path> {
+        self.workspace
+            .files
+            .get_key_value(origin)
+            .map(|(p, _)| p.as_path())
+    }
+
     fn resolve_type_name(&mut self, origin: &Path, name: &str) -> TypeNameLookup<'a> {
         self.env_cache
             .resolve_type_name(self.workspace, origin, name)
@@ -150,16 +176,15 @@ impl<'a> TypeArena<'a> {
         let Some(root) = parsed.root() else {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         };
-        self.lower_type_tree_node(
+        let mut ctx = TypeLowerCtx {
             origin,
             source,
             parsed,
-            root,
             file_offset,
             environment,
             const_eval,
-            0,
-        )
+        };
+        self.lower_type_tree_node(&mut ctx, root, 0)
     }
 
     /// Lower one specific node inside an already-parsed [`TypeSyntax`] tree
@@ -178,34 +203,27 @@ impl<'a> TypeArena<'a> {
         if source.len() > MAX_BYTES || parsed.tree_overflowed() {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         }
-        self.lower_type_tree_node(
+        let mut ctx = TypeLowerCtx {
             origin,
             source,
             parsed,
-            node_id,
             file_offset,
             environment,
             const_eval,
-            0,
-        )
+        };
+        self.lower_type_tree_node(&mut ctx, node_id, 0)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_type_tree_node(
         &mut self,
-        origin: &Path,
-        source: &str,
-        parsed: &TypeSyntax,
+        ctx: &mut TypeLowerCtx<'_, '_, 'a>,
         node_id: TypeNodeId,
-        file_offset: Option<usize>,
-        environment: &[(&str, TypeId)],
-        const_eval: ConstExprEval<'_, 'a>,
         depth: usize,
     ) -> CheckOutcome<TypeId> {
         if depth >= MAX_DEPTH {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         }
-        let Some(node) = parsed.tree_node(node_id) else {
+        let Some(node) = ctx.parsed.tree_node(node_id) else {
             return CheckOutcome::Unknown(UnknownReason::SyntaxError);
         };
 
@@ -214,63 +232,24 @@ impl<'a> TypeArena<'a> {
                 return CheckOutcome::Unknown(UnknownReason::SyntaxError);
             }
             TypeTreeKind::Parenthesized(inner) => {
-                return self.lower_type_tree_node(
-                    origin,
-                    source,
-                    parsed,
-                    *inner,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                );
+                return self.lower_type_tree_node(ctx, *inner, depth + 1);
             }
-            TypeTreeKind::Pointer(inner) => match self.lower_type_tree_node(
-                origin,
-                source,
-                parsed,
+            TypeTreeKind::Pointer(inner) => Ty::Pointer(try_lower!(self.lower_type_tree_node(
+                ctx,
                 *inner,
-                file_offset,
-                environment,
-                const_eval,
-                depth + 1,
-            ) {
-                CheckOutcome::Ok(element) => Ty::Pointer(element),
-                other => return other,
-            },
-            TypeTreeKind::Slice(inner) => match self.lower_type_tree_node(
-                origin,
-                source,
-                parsed,
+                depth + 1
+            ))),
+            TypeTreeKind::Slice(inner) => Ty::Slice(try_lower!(self.lower_type_tree_node(
+                ctx,
                 *inner,
-                file_offset,
-                environment,
-                const_eval,
-                depth + 1,
-            ) {
-                CheckOutcome::Ok(element) => Ty::Slice(element),
-                other => return other,
-            },
+                depth + 1
+            ))),
             TypeTreeKind::Array { len_expr, elem } => {
-                let element = match self.lower_type_tree_node(
-                    origin,
-                    source,
-                    parsed,
-                    *elem,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                ) {
-                    CheckOutcome::Ok(ty) => ty,
-                    other => return other,
-                };
+                let element = try_lower!(self.lower_type_tree_node(ctx, *elem, depth + 1));
                 let Some(expr_id) = *len_expr else {
                     return CheckOutcome::Unknown(UnknownReason::Unsupported);
                 };
-                let Some(length) =
-                    self.eval_const_array_length(origin, source, parsed, expr_id, const_eval)
-                else {
+                let Some(length) = self.eval_const_array_length(ctx, expr_id) else {
                     return CheckOutcome::Unknown(UnknownReason::Unsupported);
                 };
                 let Some(int_bits) = self.integer_bits() else {
@@ -283,35 +262,11 @@ impl<'a> TypeArena<'a> {
                 Ty::Array { length, element }
             }
             TypeTreeKind::Map { key, value } => {
-                let key = match self.lower_type_tree_node(
-                    origin,
-                    source,
-                    parsed,
-                    *key,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                ) {
-                    CheckOutcome::Ok(ty) => ty,
-                    other => return other,
-                };
+                let key = try_lower!(self.lower_type_tree_node(ctx, *key, depth + 1));
                 if !self.mode.is_symbolic() && self.comparable(key, depth + 1) == Some(false) {
                     return CheckOutcome::Invalid(());
                 }
-                let value = match self.lower_type_tree_node(
-                    origin,
-                    source,
-                    parsed,
-                    *value,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                ) {
-                    CheckOutcome::Ok(ty) => ty,
-                    other => return other,
-                };
+                let value = try_lower!(self.lower_type_tree_node(ctx, *value, depth + 1));
                 Ty::Map { key, value }
             }
             TypeTreeKind::Chan { dir, elem } => {
@@ -320,94 +275,35 @@ impl<'a> TypeArena<'a> {
                     ChanDir::Recv => Direction::Receive,
                     ChanDir::Both => Direction::Both,
                 };
-                let element = match self.lower_type_tree_node(
-                    origin,
-                    source,
-                    parsed,
-                    *elem,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                ) {
-                    CheckOutcome::Ok(ty) => ty,
-                    other => return other,
-                };
+                let element = try_lower!(self.lower_type_tree_node(ctx, *elem, depth + 1));
                 Ty::Chan { direction, element }
             }
             TypeTreeKind::Func(sig_id) => {
-                return self.lower_sig_node_checked(
-                    origin,
-                    source,
-                    parsed,
-                    *sig_id,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                );
+                return self.lower_sig_node_checked(ctx, *sig_id, depth + 1);
             }
             TypeTreeKind::Struct { fields } => {
-                return self.lower_struct_fields_checked(
-                    origin,
-                    source,
-                    parsed,
-                    fields.clone(),
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth + 1,
-                );
+                return self.lower_struct_fields_checked(ctx, fields.clone(), depth + 1);
             }
             TypeTreeKind::Interface { members } => {
-                let Some(origin_path) = self
-                    .workspace
-                    .files
-                    .get_key_value(origin)
-                    .map(|(p, _)| p.as_path())
-                else {
+                let Some(origin_path) = self.workspace_origin(ctx.origin) else {
                     return CheckOutcome::Unknown(UnknownReason::MissingMetadata);
                 };
                 return self.lower_interface_members_checked(
                     origin_path,
-                    source,
-                    parsed,
+                    ctx,
                     members.clone(),
-                    file_offset,
-                    environment,
-                    const_eval,
                     depth + 1,
                 );
             }
             TypeTreeKind::Name { .. } | TypeTreeKind::Qualified { .. } => {
-                return self.lower_named_or_instantiated(
-                    origin,
-                    source,
-                    parsed,
-                    node_id,
-                    &[],
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth,
-                );
+                return self.lower_named_or_instantiated(ctx, node_id, &[], depth);
             }
             TypeTreeKind::Instantiation { base, args } => {
-                let arg_ids = parsed.type_node_list(args.clone());
+                let arg_ids = ctx.parsed.type_node_list(args.clone());
                 if arg_ids.is_empty() {
                     return CheckOutcome::Unknown(UnknownReason::SyntaxError);
                 }
-                return self.lower_named_or_instantiated(
-                    origin,
-                    source,
-                    parsed,
-                    *base,
-                    arg_ids,
-                    file_offset,
-                    environment,
-                    const_eval,
-                    depth,
-                );
+                return self.lower_named_or_instantiated(ctx, *base, arg_ids, depth);
             }
             TypeTreeKind::Union { .. } | TypeTreeKind::Approx(_) => {
                 return CheckOutcome::Unknown(UnknownReason::SyntaxError);
@@ -419,20 +315,14 @@ impl<'a> TypeArena<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lower_named_or_instantiated(
         &mut self,
-        origin: &Path,
-        source: &str,
-        parsed: &TypeSyntax,
+        ctx: &mut TypeLowerCtx<'_, '_, 'a>,
         base_id: TypeNodeId,
         arg_ids: &[TypeNodeId],
-        file_offset: Option<usize>,
-        environment: &[(&str, TypeId)],
-        const_eval: ConstExprEval<'_, 'a>,
         depth: usize,
     ) -> CheckOutcome<TypeId> {
-        let Some(base_node) = parsed.tree_node(base_id) else {
+        let Some(base_node) = ctx.parsed.tree_node(base_id) else {
             return CheckOutcome::Unknown(UnknownReason::SyntaxError);
         };
         let is_unqualified = match base_node.kind {
@@ -440,7 +330,7 @@ impl<'a> TypeArena<'a> {
             TypeTreeKind::Qualified { .. } => false,
             _ => return CheckOutcome::Unknown(UnknownReason::SyntaxError),
         };
-        let Some(name) = source.get(base_node.byte_range()) else {
+        let Some(name) = ctx.source.get(base_node.byte_range()) else {
             return CheckOutcome::Unknown(UnknownReason::SyntaxError);
         };
         if name == "_" {
@@ -448,21 +338,22 @@ impl<'a> TypeArena<'a> {
         }
         let has_args = !arg_ids.is_empty();
         if is_unqualified
-            && let Some((_, ty)) = environment.iter().find(|(param, _)| *param == name)
+            && let Some((_, ty)) = ctx.environment.iter().find(|(param, _)| *param == name)
         {
-            if has_args {
-                return CheckOutcome::Invalid(());
-            }
-            return CheckOutcome::Ok(*ty);
+            return if has_args {
+                CheckOutcome::Invalid(())
+            } else {
+                CheckOutcome::Ok(*ty)
+            };
         }
-        let Some(declaration) = self.resolve_type_name(origin, name) else {
+        let Some(declaration) = self.resolve_type_name(ctx.origin, name) else {
             return CheckOutcome::Unknown(UnknownReason::MissingMetadata);
         };
         if declaration.is_none() && matches!(name, "any" | "error") {
             if has_args {
                 return CheckOutcome::Invalid(());
             }
-            return match self.builtin_interface(origin, name == "error") {
+            return match self.builtin_interface(ctx.origin, name == "error") {
                 Some(ty) => CheckOutcome::Ok(ty),
                 None => CheckOutcome::Unknown(UnknownReason::BudgetExceeded),
             };
@@ -502,20 +393,11 @@ impl<'a> TypeArena<'a> {
             if arguments.len() >= self.active_node_limit() {
                 return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
             }
-            let arg = match self.lower_type_tree_node(
-                origin,
-                source,
-                parsed,
+            arguments.push(try_lower!(self.lower_type_tree_node(
+                ctx,
                 arg_id,
-                file_offset,
-                environment,
-                const_eval,
-                depth + 1,
-            ) {
-                CheckOutcome::Ok(ty) => ty,
-                other => return other,
-            };
-            arguments.push(arg);
+                depth + 1
+            )));
         }
         match self.push_named(DeclId { file, symbol }, &arguments, symbol.alias) {
             Some(ty) => CheckOutcome::Ok(ty),
@@ -525,14 +407,11 @@ impl<'a> TypeArena<'a> {
 
     fn eval_const_array_length(
         &mut self,
-        origin: &Path,
-        source: &str,
-        parsed: &TypeSyntax,
+        ctx: &mut TypeLowerCtx<'_, '_, 'a>,
         expr_id: ExprId,
-        const_eval: ConstExprEval<'_, 'a>,
     ) -> Option<u64> {
-        let expr = parsed.expression(expr_id)?;
-        let expr_text = source.get(expr.span.clone())?.trim();
+        let expr = ctx.parsed.expression(expr_id)?;
+        let expr_text = ctx.source.get(expr.span.clone())?.trim();
         if expr_text.is_empty() || expr_text.len() > 1024 {
             return None;
         }
@@ -542,7 +421,7 @@ impl<'a> TypeArena<'a> {
             return Some(length);
         }
         let int_bits = self.integer_bits()?;
-        let op = const_eval(self, origin, source, parsed, expr_id)?;
+        let op = (ctx.const_eval)(self, ctx.origin, ctx.source, ctx.parsed, expr_id)?;
         if op.mode != Mode::Constant {
             return None;
         }

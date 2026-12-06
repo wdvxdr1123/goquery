@@ -77,66 +77,18 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                     return ExprOutcome::invalid();
                 };
                 let _ = self.decls.generic_type_origin(self.arena, decl);
-                if let Some(inst_ty) = self
-                    .arena
-                    .push_named(decl, &type_args, decl.symbol.alias)
-                    .filter(|&ty| self.arena.validate_type(ty).is_some())
-                {
-                    let final_ty = if decl.symbol.alias {
-                        self.arena.unalias(inst_ty)
-                    } else {
-                        Some(inst_ty)
-                    };
-                    if let Some(final_ty) = final_ty {
-                        self.record_instance(
-                            ident_span,
-                            InstanceInfo {
-                                target: decl_object(decl),
-                                type_args: type_args.into_boxed_slice(),
-                                instantiated: final_ty,
-                            },
-                        );
-                        return ExprOutcome::Value(Operand {
-                            mode: Mode::TypeExpr,
-                            ty: final_ty,
-                            value: None,
-                        });
-                    }
-                }
-                ExprOutcome::invalid()
+                self.instantiate_named_type_expr(decl, decl.symbol.alias, ident_span, type_args)
             }
             ExprOutcome::Value(op) if op.mode == Mode::TypeExpr => {
                 let Some(type_args) = self.collect_explicit_type_args(arguments) else {
                     return ExprOutcome::invalid();
                 };
-                if let Some((decl, _existing, is_alias)) = self.arena.named_declaration(op.ty)
-                    && let Some(inst_ty) = self
-                        .arena
-                        .push_named(decl, &type_args, is_alias)
-                        .filter(|&ty| self.arena.validate_type(ty).is_some())
-                {
-                    let final_ty = if is_alias {
-                        self.arena.unalias(inst_ty)
-                    } else {
-                        Some(inst_ty)
-                    };
-                    if let Some(final_ty) = final_ty {
-                        self.record_instance(
-                            ident_span,
-                            InstanceInfo {
-                                target: decl_object(decl),
-                                type_args: type_args.into_boxed_slice(),
-                                instantiated: final_ty,
-                            },
-                        );
-                        return ExprOutcome::Value(Operand {
-                            mode: Mode::TypeExpr,
-                            ty: final_ty,
-                            value: None,
-                        });
+                match self.arena.named_declaration(op.ty) {
+                    Some((decl, _, is_alias)) => {
+                        self.instantiate_named_type_expr(decl, is_alias, ident_span, type_args)
                     }
+                    None => ExprOutcome::invalid(),
                 }
-                ExprOutcome::invalid()
             }
             ExprOutcome::Value(op) if op.mode.is_value() => {
                 if arguments.len() != 1 {
@@ -162,12 +114,46 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 ExprOutcome::invalid()
             }
             _ => {
-                for &arg_id in arguments {
-                    let _ = self.check_expr_outcome(arg_id, None);
-                }
+                self.check_exprs(arguments);
                 ExprOutcome::invalid()
             }
         }
+    }
+
+    fn instantiate_named_type_expr(
+        &mut self,
+        decl: DeclId<'a>,
+        is_alias: bool,
+        ident_span: [u32; 2],
+        type_args: Vec<TypeId>,
+    ) -> ExprOutcome<'a, 'b> {
+        let Some(inst_ty) = self
+            .arena
+            .push_named(decl, &type_args, is_alias)
+            .filter(|&ty| self.arena.validate_type(ty).is_some())
+        else {
+            return ExprOutcome::invalid();
+        };
+        let Some(final_ty) = (if is_alias {
+            self.arena.unalias(inst_ty)
+        } else {
+            Some(inst_ty)
+        }) else {
+            return ExprOutcome::invalid();
+        };
+        self.record_instance(
+            ident_span,
+            InstanceInfo {
+                target: decl_object(decl),
+                type_args: type_args.into_boxed_slice(),
+                instantiated: final_ty,
+            },
+        );
+        ExprOutcome::Value(Operand {
+            mode: Mode::TypeExpr,
+            ty: final_ty,
+            value: None,
+        })
     }
 
     fn collect_explicit_type_args(&mut self, arguments: &[ExprId]) -> Option<Vec<TypeId>> {

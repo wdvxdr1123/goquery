@@ -100,6 +100,13 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
             })
     }
 
+    fn tracked_callee_obj(&self, function: ExprId) -> Option<ObjectRef<'a>> {
+        self.record_mask
+            .contains(RecordMask::CALLS)
+            .then(|| self.callee_obj_at(function))
+            .flatten()
+    }
+
     fn finish_conversion_call(
         &mut self,
         function: ExprId,
@@ -109,11 +116,7 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         call_span: &Range<usize>,
         int_bits: u32,
     ) -> ExprOutcome<'a, 'b> {
-        let callee_obj = self
-            .record_mask
-            .contains(RecordMask::CALLS)
-            .then(|| self.callee_obj_at(function))
-            .flatten();
+        let callee_obj = self.tracked_callee_obj(function);
         self.record_call_site(
             call_span,
             function,
@@ -184,36 +187,15 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 ty: generic_ty,
                 explicit_type_args,
             } => {
-                let Some(callee_span) = self.callee_ident_span(function) else {
-                    self.check_exprs(arguments);
-                    self.record_call_site(
-                        call_span,
-                        function,
-                        arguments,
-                        Some(decl_object(decl)),
-                        None,
-                        false,
-                        false,
-                    );
-                    return ExprOutcome::invalid();
-                };
-                let Some((inst_ty, actual_ops)) = self.instantiate_generic_call(
+                let Some((inst_ty, actual_ops)) = self.resolve_generic_call(
                     decl,
-                    callee_span,
                     generic_ty,
                     &explicit_type_args,
+                    function,
                     arguments,
                     variadic,
+                    call_span,
                 ) else {
-                    self.record_call_site(
-                        call_span,
-                        function,
-                        arguments,
-                        Some(decl_object(decl)),
-                        None,
-                        false,
-                        false,
-                    );
                     return ExprOutcome::invalid();
                 };
                 self.finish_signature_call(
@@ -227,11 +209,7 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 )
             }
             ExprOutcome::Value(callee) if callee.mode.is_value() => {
-                let obj = self
-                    .record_mask
-                    .contains(RecordMask::CALLS)
-                    .then(|| self.callee_obj_at(function))
-                    .flatten();
+                let obj = self.tracked_callee_obj(function);
                 self.finish_signature_call(
                     function, callee.ty, obj, arguments, None, variadic, call_span,
                 )
@@ -253,6 +231,45 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_generic_call(
+        &mut self,
+        decl: crate::analysis::engine::obj::DeclId<'a>,
+        generic_ty: TypeId,
+        explicit_type_args: &[TypeId],
+        function: ExprId,
+        arguments: &[ExprId],
+        variadic: bool,
+        call_span: &Range<usize>,
+    ) -> Option<(TypeId, Vec<Operand>)> {
+        let result = match self.callee_ident_span(function) {
+            Some(callee_span) => self.instantiate_generic_call(
+                decl,
+                callee_span,
+                generic_ty,
+                explicit_type_args,
+                arguments,
+                variadic,
+            ),
+            None => {
+                self.check_exprs(arguments);
+                None
+            }
+        };
+        if result.is_none() {
+            self.record_call_site(
+                call_span,
+                function,
+                arguments,
+                Some(decl_object(decl)),
+                None,
+                false,
+                false,
+            );
+        }
+        result
+    }
+
     fn recover_call(
         &mut self,
         function: ExprId,
@@ -260,11 +277,7 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         call_span: &Range<usize>,
         callee: &ExprOutcome<'a, 'b>,
     ) {
-        let obj = self
-            .record_mask
-            .contains(RecordMask::CALLS)
-            .then(|| self.callee_obj_at(function))
-            .flatten();
+        let obj = self.tracked_callee_obj(function);
         if matches!(callee, ExprOutcome::InvalidImportedVar) {
             // go/types stops at signature selection for this callee. A
             // skipped closure can have bindings that the scope walk seeded
@@ -296,11 +309,7 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
     ) -> Option<(TypeId, Vec<Operand>)> {
         match callee {
             ExprOutcome::Value(op) if op.mode.is_value() => {
-                let obj = self
-                    .record_mask
-                    .contains(RecordMask::CALLS)
-                    .then(|| self.callee_obj_at(function))
-                    .flatten();
+                let obj = self.tracked_callee_obj(function);
                 self.record_call_site(
                     call_span,
                     function,
@@ -318,38 +327,15 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 ty: generic_ty,
                 explicit_type_args,
             } => {
-                let Some(callee_span) = self.callee_ident_span(function) else {
-                    self.check_exprs(arguments);
-                    self.record_call_site(
-                        call_span,
-                        function,
-                        arguments,
-                        Some(decl_object(decl)),
-                        None,
-                        false,
-                        false,
-                    );
-                    return None;
-                };
-                let Some((inst, ops)) = self.instantiate_generic_call(
+                let (inst, ops) = self.resolve_generic_call(
                     decl,
-                    callee_span,
                     generic_ty,
                     &explicit_type_args,
+                    function,
                     arguments,
                     variadic,
-                ) else {
-                    self.record_call_site(
-                        call_span,
-                        function,
-                        arguments,
-                        Some(decl_object(decl)),
-                        None,
-                        false,
-                        false,
-                    );
-                    return None;
-                };
+                    call_span,
+                )?;
                 self.record_call_site(
                     call_span,
                     function,
@@ -368,29 +354,6 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         }
     }
 
-    fn evaluate_signature_results(
-        &mut self,
-        callee_ty: TypeId,
-        actual_ops: &[Operand],
-        variadic: bool,
-        count: usize,
-        int_bits: u32,
-    ) -> Option<Vec<Operand>> {
-        let results = self
-            .arena
-            .call_results(callee_ty, actual_ops, variadic, count, int_bits)?;
-        Some(
-            results
-                .iter()
-                .map(|&ty| Operand {
-                    mode: Mode::Value,
-                    ty,
-                    value: None,
-                })
-                .collect(),
-        )
-    }
-
     pub(super) fn check_call_any_arity(
         &mut self,
         function: ExprId,
@@ -399,24 +362,19 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         call_span: &Range<usize>,
     ) -> Option<Vec<Operand>> {
         let int_bits = self.int_bits()?;
-
         let variadic = ellipsis.is_some();
         let (callee_ty, actual_ops) = match self.check_expr_outcome(function, None) {
-            ExprOutcome::Value(Operand {
-                mode: Mode::Builtin(bf),
-                ..
-            }) => {
-                let outcome = self.check_builtin_call(bf, function, arguments, ellipsis, call_span);
-                if let ExprOutcome::Value(op) = outcome {
-                    self.record_type_and_value(self.abs_span(call_span), op);
-                    return Some(vec![op]);
-                }
-                return None;
-            }
-            ExprOutcome::Value(callee) if callee.mode == Mode::TypeExpr => {
-                let outcome = self.finish_conversion_call(
-                    function, callee.ty, arguments, variadic, call_span, int_bits,
-                );
+            ExprOutcome::Value(callee)
+                if matches!(callee.mode, Mode::Builtin(_) | Mode::TypeExpr) =>
+            {
+                let outcome = match callee.mode {
+                    Mode::Builtin(bf) => {
+                        self.check_builtin_call(bf, function, arguments, ellipsis, call_span)
+                    }
+                    _ => self.finish_conversion_call(
+                        function, callee.ty, arguments, variadic, call_span, int_bits,
+                    ),
+                };
                 if let ExprOutcome::Value(op) = outcome {
                     self.record_type_and_value(self.abs_span(call_span), op);
                     return Some(vec![op]);
@@ -440,13 +398,16 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         ) {
             return None;
         }
-        let out = self.evaluate_signature_results(
-            callee_ty,
-            &actual_ops,
-            variadic,
-            results.len(),
-            int_bits,
-        )?;
+        let out: Vec<Operand> = self
+            .arena
+            .call_results(callee_ty, &actual_ops, variadic, results.len(), int_bits)?
+            .iter()
+            .map(|&ty| Operand {
+                mode: Mode::Value,
+                ty,
+                value: None,
+            })
+            .collect();
         if out.is_empty() {
             self.no_call_value(function, arguments, variadic, call_span);
             return None;

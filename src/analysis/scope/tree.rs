@@ -226,19 +226,8 @@ impl ScopeTree {
     }
 
     pub(crate) fn binding_case_scope(&self, target: LocalId) -> Option<[u32; 2]> {
-        for node in &self.nodes {
-            if node.kind != ScopeKind::CaseClause {
-                continue;
-            }
-            let mut cursor = node.last_binding;
-            while let Some(id) = cursor {
-                if id == target {
-                    return Some(node.extent);
-                }
-                cursor = self.bindings.get(id.0 as usize)?.prev_in_scope;
-            }
-        }
-        None
+        let node = self.nodes.get(self.binding_scope(target)?.0 as usize)?;
+        (node.kind == ScopeKind::CaseClause).then_some(node.extent)
     }
 
     pub(crate) fn binding_scope(&self, target: LocalId) -> Option<ScopeId> {
@@ -310,6 +299,35 @@ impl ScopeTree {
         self.range_blanks.contains(&span)
     }
 
+    fn push_param_bindings(
+        &mut self,
+        source: &str,
+        scope: ScopeId,
+        base: usize,
+        parameters: &[crate::syntax::Parameter],
+        visible_from: Option<u32>,
+        kind: LocalBindingKind,
+    ) {
+        for (index, parameter) in parameters.iter().enumerate() {
+            let Some(name) = &parameter.name else {
+                continue;
+            };
+            let abs = to_abs_span(base, name);
+            if span_text(source, abs) == Some("_") {
+                continue;
+            }
+            self.push_binding(
+                scope,
+                abs,
+                visible_from.unwrap_or(abs[0]),
+                kind,
+                BindingInit::SignatureParam {
+                    index: u16::try_from(index).unwrap_or(u16::MAX),
+                },
+            );
+        }
+    }
+
     fn populate_signature(
         &mut self,
         source: &str,
@@ -319,24 +337,14 @@ impl ScopeTree {
         signature: &Signature,
     ) {
         let visible_body = u32::try_from(body_base).unwrap_or(0);
-        for (index, parameter) in signature.type_parameters.iter().enumerate() {
-            let Some(span) = &parameter.name else {
-                continue;
-            };
-            let abs = to_abs_span(sig_base, span);
-            if span_text(source, abs) == Some("_") {
-                continue;
-            }
-            self.push_binding(
-                scope,
-                abs,
-                abs[0],
-                LocalBindingKind::TypeParam,
-                BindingInit::SignatureParam {
-                    index: u16::try_from(index).unwrap_or(u16::MAX),
-                },
-            );
-        }
+        self.push_param_bindings(
+            source,
+            scope,
+            sig_base,
+            &signature.type_parameters,
+            None,
+            LocalBindingKind::TypeParam,
+        );
         if let Some(receiver) = signature.receiver.first() {
             if let Some(sig_slice) = source.get(sig_base..) {
                 for span in crate::analysis::engine::scope::receiver_parameters(
@@ -358,62 +366,47 @@ impl ScopeTree {
                     );
                 }
             }
-            if let Some(name) = &receiver.name {
-                let abs = to_abs_span(sig_base, name);
-                if span_text(source, abs) != Some("_") {
-                    self.push_binding(
-                        scope,
-                        abs,
-                        visible_body,
-                        LocalBindingKind::Receiver,
-                        BindingInit::SignatureParam { index: 0 },
-                    );
-                }
-            }
-        }
-        for (index, parameter) in signature.parameters.iter().enumerate() {
-            let Some(name) = &parameter.name else {
-                continue;
-            };
-            let abs = to_abs_span(sig_base, name);
-            if span_text(source, abs) == Some("_") {
-                continue;
-            }
-            self.push_binding(
+            self.push_param_bindings(
+                source,
                 scope,
-                abs,
-                visible_body,
-                LocalBindingKind::Param,
-                BindingInit::SignatureParam {
-                    index: u16::try_from(index).unwrap_or(u16::MAX),
-                },
+                sig_base,
+                std::slice::from_ref(receiver),
+                Some(visible_body),
+                LocalBindingKind::Receiver,
             );
         }
-        for (index, result) in signature.results.iter().enumerate() {
-            let Some(name) = &result.name else {
-                continue;
-            };
-            let abs = to_abs_span(sig_base, name);
-            if span_text(source, abs) == Some("_") {
-                continue;
-            }
-            self.push_binding(
-                scope,
-                abs,
-                visible_body,
-                LocalBindingKind::NamedResult,
-                BindingInit::SignatureParam {
-                    index: u16::try_from(index).unwrap_or(u16::MAX),
-                },
-            );
-        }
+        self.push_param_bindings(
+            source,
+            scope,
+            sig_base,
+            &signature.parameters,
+            Some(visible_body),
+            LocalBindingKind::Param,
+        );
+        self.push_param_bindings(
+            source,
+            scope,
+            sig_base,
+            &signature.results,
+            Some(visible_body),
+            LocalBindingKind::NamedResult,
+        );
     }
 
-    pub(crate) fn innermost_scope(&self, offset: u32) -> ScopeId {
+    fn innermost_scope_with(&self, offset: u32, skip_closed_at: Option<&str>) -> ScopeId {
         let mut best_id = ScopeId(0);
         let mut best_len = u32::MAX;
         for (index, node) in self.nodes.iter().enumerate() {
-            if node.extent[0] <= offset && offset <= node.extent[1] {
+            let skip = skip_closed_at.is_some_and(|source| {
+                node.kind != ScopeKind::FuncSignature
+                    && offset == node.extent[1]
+                    && node.extent[1] > node.extent[0]
+                    && source
+                        .as_bytes()
+                        .get(node.extent[1] as usize - 1)
+                        .is_some_and(|b| *b == b'}')
+            });
+            if !skip && node.extent[0] <= offset && offset <= node.extent[1] {
                 let len = node.extent[1].saturating_sub(node.extent[0]);
                 if len <= best_len {
                     best_len = len;
@@ -422,6 +415,10 @@ impl ScopeTree {
             }
         }
         best_id
+    }
+
+    pub(crate) fn innermost_scope(&self, offset: u32) -> ScopeId {
+        self.innermost_scope_with(offset, None)
     }
 
     pub(crate) fn resolve_at(&self, source: &str, offset: u32, ident: &str) -> Option<LocalId> {
@@ -507,13 +504,16 @@ impl ScopeTree {
         }
     }
 
-    pub(crate) fn visible_bindings<'t>(
+    fn collect_visible<'t, T>(
         &'t self,
         source: &'t str,
         offset: u32,
-    ) -> Vec<(&'t str, LocalId)> {
+        start: ScopeId,
+        mut build: impl FnMut(LocalId, &'t str, &LocalBinding, &ScopeNode) -> T,
+        name_of: impl Fn(&T) -> &'t str,
+    ) -> Vec<T> {
         let mut visible = Vec::new();
-        let mut current = Some(self.innermost_scope(offset));
+        let mut current = Some(start);
         while let Some(scope_id) = current {
             let Some(node) = self.nodes.get(scope_id.0 as usize) else {
                 break;
@@ -523,15 +523,29 @@ impl ScopeTree {
                 let binding = &self.bindings[id.0 as usize];
                 if binding.visible_from <= offset
                     && let Some(name) = span_text(source, binding.name_span)
-                    && !visible.iter().any(|&(seen, _)| seen == name)
+                    && !visible.iter().any(|item| name_of(item) == name)
                 {
-                    visible.push((name, id));
+                    visible.push(build(id, name, binding, node));
                 }
                 binding_id = binding.prev_in_scope;
             }
             current = node.parent;
         }
         visible
+    }
+
+    pub(crate) fn visible_bindings<'t>(
+        &'t self,
+        source: &'t str,
+        offset: u32,
+    ) -> Vec<(&'t str, LocalId)> {
+        self.collect_visible(
+            source,
+            offset,
+            self.innermost_scope(offset),
+            |id, name, _, _| (name, id),
+            |&(name, _)| name,
+        )
     }
 
     /// Completion-oriented visible bindings: skips closed inner blocks at EOF
@@ -541,53 +555,19 @@ impl ScopeTree {
         source: &'t str,
         offset: u32,
     ) -> Vec<(LocalId, &'t str, [u32; 2], u32, bool)> {
-        let mut best_id = ScopeId(0);
-        let mut best_len = u32::MAX;
-        for (index, node) in self.nodes.iter().enumerate() {
-            let contains = if node.kind != ScopeKind::FuncSignature
-                && offset == node.extent[1]
-                && node.extent[1] > node.extent[0]
-                && source
-                    .as_bytes()
-                    .get(node.extent[1] as usize - 1)
-                    .is_some_and(|b| *b == b'}')
-            {
-                false
-            } else {
-                node.extent[0] <= offset && offset <= node.extent[1]
-            };
-            if contains {
-                let len = node.extent[1].saturating_sub(node.extent[0]);
-                if len <= best_len {
-                    best_len = len;
-                    best_id = ScopeId(index as u32);
-                }
-            }
-        }
-        let mut visible: Vec<(LocalId, &'t str, [u32; 2], u32, bool)> = Vec::new();
-        let mut current = Some(best_id);
-        while let Some(scope_id) = current {
-            let Some(node) = self.nodes.get(scope_id.0 as usize) else {
-                break;
-            };
-            let mut binding_id = node.last_binding;
-            while let Some(id) = binding_id {
-                let binding = &self.bindings[id.0 as usize];
-                if binding.visible_from <= offset
-                    && let Some(name) = span_text(source, binding.name_span)
-                    && !visible.iter().any(|&(_, seen, ..)| seen == name)
-                {
-                    let is_type = matches!(
-                        binding.kind,
-                        LocalBindingKind::TypeDecl { .. } | LocalBindingKind::TypeParam
-                    );
-                    visible.push((id, name, binding.name_span, node.extent[0], is_type));
-                }
-                binding_id = binding.prev_in_scope;
-            }
-            current = node.parent;
-        }
-        visible
+        self.collect_visible(
+            source,
+            offset,
+            self.innermost_scope_with(offset, Some(source)),
+            |id, name, binding, node| {
+                let is_type = matches!(
+                    binding.kind,
+                    LocalBindingKind::TypeDecl { .. } | LocalBindingKind::TypeParam
+                );
+                (id, name, binding.name_span, node.extent[0], is_type)
+            },
+            |&(_, name, ..)| name,
+        )
     }
 }
 
@@ -643,13 +623,11 @@ impl TreeBuilder<'_> {
             return;
         };
         match &stmt.kind {
-            StmtKind::Block { statements } => {
+            StmtKind::Block { statements }
+            | StmtKind::DeclarationGroup {
+                declarations: statements,
+            } => {
                 for &child in statements {
-                    self.walk_top_level_stmt(scope, base, body, child, depth + 1);
-                }
-            }
-            StmtKind::DeclarationGroup { declarations } => {
-                for &child in declarations {
                     self.walk_top_level_stmt(scope, base, body, child, depth + 1);
                 }
             }
@@ -726,24 +704,14 @@ impl TreeBuilder<'_> {
                     else {
                         return;
                     };
-                    for (index, parameter) in parameters.parameters.iter().enumerate() {
-                        let Some(name) = &parameter.name else {
-                            continue;
-                        };
-                        let abs = to_abs_span(base, name);
-                        if span_text(self.source, abs) == Some("_") {
-                            continue;
-                        }
-                        self.tree.push_binding(
-                            tp_scope,
-                            abs,
-                            tp_start,
-                            LocalBindingKind::TypeParam,
-                            BindingInit::SignatureParam {
-                                index: u16::try_from(index).unwrap_or(u16::MAX),
-                            },
-                        );
-                    }
+                    self.tree.push_param_bindings(
+                        self.source,
+                        tp_scope,
+                        base,
+                        &parameters.parameters,
+                        Some(tp_start),
+                        LocalBindingKind::TypeParam,
+                    );
                 }
                 let is_type = kw_text == "type";
                 let kind = match kw_text {
@@ -868,39 +836,7 @@ impl TreeBuilder<'_> {
                     .and_then(|op| self.source.get(base + op.start..base + op.end))
                     == Some(":=")
                 {
-                    for (index, expr_id) in left.iter().enumerate() {
-                        let Some(expr) = body.expression(*expr_id) else {
-                            continue;
-                        };
-                        if !matches!(expr.kind, ExprKind::Name) {
-                            continue;
-                        }
-                        let abs = to_abs_span(base, &expr.span);
-                        let Some(name) = span_text(self.source, abs) else {
-                            continue;
-                        };
-                        if name == "_" {
-                            self.tree.range_blanks.push(abs);
-                            continue;
-                        }
-                        if self.tree.has_in_scope(self.source, scope, name) {
-                            continue;
-                        }
-                        self.tree.push_binding(
-                            scope,
-                            abs,
-                            own[1],
-                            if index == 0 {
-                                LocalBindingKind::RangeKey
-                            } else {
-                                LocalBindingKind::RangeVal
-                            },
-                            BindingInit::Range {
-                                clause: stmt_id,
-                                is_value: index > 0,
-                            },
-                        );
-                    }
+                    self.bind_lhs_names(scope, base, body, stmt_id, left, own[1], true);
                 }
             }
             StmtKind::Switch { init, tag, cases } => {
@@ -1007,6 +943,20 @@ impl TreeBuilder<'_> {
         left: &[ExprId],
         visible_from: u32,
     ) {
+        self.bind_lhs_names(scope, base, body, stmt_id, left, visible_from, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_lhs_names(
+        &mut self,
+        scope: ScopeId,
+        base: usize,
+        body: &BlockTree,
+        stmt_id: StmtId,
+        left: &[ExprId],
+        visible_from: u32,
+        is_range: bool,
+    ) {
         for (index, expr_id) in left.iter().enumerate() {
             let Some(expr) = body.expression(*expr_id) else {
                 continue;
@@ -1018,19 +968,37 @@ impl TreeBuilder<'_> {
             let Some(name) = span_text(self.source, abs) else {
                 continue;
             };
-            if name == "_" || self.tree.has_in_scope(self.source, scope, name) {
+            if name == "_" {
+                if is_range {
+                    self.tree.range_blanks.push(abs);
+                }
                 continue;
             }
-            self.tree.push_binding(
-                scope,
-                abs,
-                visible_from,
-                LocalBindingKind::ShortVar,
-                BindingInit::ShortDefine {
-                    stmt: stmt_id,
-                    lhs_index: u16::try_from(index).unwrap_or(u16::MAX),
-                },
-            );
+            if self.tree.has_in_scope(self.source, scope, name) {
+                continue;
+            }
+            let (kind, init) = if is_range {
+                (
+                    if index == 0 {
+                        LocalBindingKind::RangeKey
+                    } else {
+                        LocalBindingKind::RangeVal
+                    },
+                    BindingInit::Range {
+                        clause: stmt_id,
+                        is_value: index > 0,
+                    },
+                )
+            } else {
+                (
+                    LocalBindingKind::ShortVar,
+                    BindingInit::ShortDefine {
+                        stmt: stmt_id,
+                        lhs_index: u16::try_from(index).unwrap_or(u16::MAX),
+                    },
+                )
+            };
+            self.tree.push_binding(scope, abs, visible_from, kind, init);
         }
     }
 
@@ -1173,26 +1141,31 @@ impl TreeBuilder<'_> {
                         .cursor_offset
                         .is_none_or(|cursor| sig_start <= cursor && cursor <= body_end)
                 {
-                    if let Some(closure) = body.closure_for(expr_id)
-                        && let Some(closure_root) = closure.body()
-                    {
-                        self.tree.complete &= closure.signature().diagnostics().is_empty()
-                            && !closure.has_body_diagnostics();
-                        if let Some(lit_scope) = self.tree.push_scope(
+                    let enter = |this: &mut Self, sig: &Signature, complete: bool| {
+                        this.tree.complete &= complete;
+                        let lit_scope = this.tree.push_scope(
                             Some(scope),
                             ScopeKind::FuncSignature,
                             [
                                 u32::try_from(sig_start).unwrap_or(0),
                                 u32::try_from(body_end).unwrap_or(0),
                             ],
-                        ) {
-                            self.tree.populate_signature(
-                                self.source,
-                                lit_scope,
-                                sig_start,
-                                body_start,
-                                closure.signature(),
-                            );
+                        )?;
+                        this.tree.populate_signature(
+                            this.source,
+                            lit_scope,
+                            sig_start,
+                            body_start,
+                            sig,
+                        );
+                        Some(lit_scope)
+                    };
+                    if let Some(closure) = body.closure_for(expr_id)
+                        && let Some(closure_root) = closure.body()
+                    {
+                        let complete = closure.signature().diagnostics().is_empty()
+                            && !closure.has_body_diagnostics();
+                        if let Some(lit_scope) = enter(self, closure.signature(), complete) {
                             self.walk_block_root(lit_scope, base, body, closure_root, depth + 1);
                         }
                     } else if let Some(sig_text) = self.source.get(sig_start..sig_end)
@@ -1200,23 +1173,9 @@ impl TreeBuilder<'_> {
                     {
                         let parsed_sig = crate::syntax::parse_literal_signature(sig_text);
                         let parsed_body = crate::syntax::parse_block(body_text);
-                        self.tree.complete &= parsed_sig.diagnostics().is_empty()
+                        let complete = parsed_sig.diagnostics().is_empty()
                             && parsed_body.diagnostics().is_empty();
-                        if let Some(lit_scope) = self.tree.push_scope(
-                            Some(scope),
-                            ScopeKind::FuncSignature,
-                            [
-                                u32::try_from(sig_start).unwrap_or(0),
-                                u32::try_from(body_end).unwrap_or(0),
-                            ],
-                        ) {
-                            self.tree.populate_signature(
-                                self.source,
-                                lit_scope,
-                                sig_start,
-                                body_start,
-                                &parsed_sig,
-                            );
+                        if let Some(lit_scope) = enter(self, &parsed_sig, complete) {
                             self.walk_function_body(lit_scope, body_start, &parsed_body, depth + 1);
                         }
                     }
@@ -1251,16 +1210,11 @@ impl TreeBuilder<'_> {
                 self.walk_expr(scope, base, body, *right, depth + 1);
             }
             ExprKind::Call {
-                function,
+                function: operand,
                 arguments,
                 ..
-            } => {
-                self.walk_expr(scope, base, body, *function, depth + 1);
-                for &arg in arguments {
-                    self.walk_expr(scope, base, body, arg, depth + 1);
-                }
             }
-            ExprKind::Index { operand, arguments } => {
+            | ExprKind::Index { operand, arguments } => {
                 self.walk_expr(scope, base, body, *operand, depth + 1);
                 for &arg in arguments {
                     self.walk_expr(scope, base, body, arg, depth + 1);

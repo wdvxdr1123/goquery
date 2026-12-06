@@ -188,39 +188,23 @@ fn receiver_line(
 }
 
 fn method_link(context: &Context<'_>, origin: &Path, symbol: &Symbol) -> Option<HoverLink> {
-    if render::gopls_test_view_link(context) || render::platform_test_variant(context) {
-        return None;
-    }
     let workspace = context.workspace();
     let receiver = symbol.receiver.as_deref()?;
     let (_, owner) =
         crate::analysis::resolve::resolve_type_declaration(workspace, origin, receiver)?;
-    if !crate::syntax::is_exported_name(&symbol.name)
-        || !crate::syntax::is_exported_name(&owner.name)
-    {
-        return None;
-    }
-    if origin.file_name()?.to_string_lossy().ends_with("_test.go") {
-        return None;
-    }
-    let consumer_file = context.file();
-    if consumer_file
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with("_test.go"))
-        && super::same_package(context, consumer_file, origin)
-    {
-        return None;
-    }
-    Some(HoverLink {
-        symbol: format!(
+    render::hover_link(
+        context,
+        origin,
+        &[&symbol.name, &owner.name],
+        format!(
             "({}.{}).{}",
             render::package_name(workspace, origin),
             owner.name,
             symbol.name
         ),
-        path: render::link_import_path(workspace, origin)?,
-        anchor: format!("{}.{}", owner.name, symbol.name),
-    })
+        format!("{}.{}", owner.name, symbol.name),
+        false,
+    )
 }
 
 fn type_symbol(
@@ -457,6 +441,35 @@ fn method_header(
     Some(Some((header, parsed)))
 }
 
+/// Load the substituted value expression of a referenced constant.
+fn constant_expression(
+    context: &Context<'_>,
+    origin: &Path,
+    name: &str,
+    budget: &mut super::value::TextBudget,
+) -> Option<(std::path::PathBuf, String)> {
+    let (file, symbol) = if let Some((alias, constant)) = name.split_once('.') {
+        context
+            .resolver()
+            .imported_symbol_iter(origin, alias)
+            .find(|(_, symbol)| symbol.is_const() && symbol.name == constant)
+    } else {
+        context
+            .resolver()
+            .unqualified_symbol(origin, name)
+            .filter(|(_, symbol)| symbol.is_const())
+    }?;
+    let file = file.clone();
+    let span = super::value::declaration_span(context, &file, symbol)?;
+    budget.read(span.len())?;
+    let source = context.workspace().source_slice(&file, span.clone())?;
+    let display = super::value::declaration_in(context, &file, &source, span.start, symbol)?;
+    Some((
+        file,
+        super::value::substitute_iota(display.value?, display.iota),
+    ))
+}
+
 /// Evaluate a named constant expression (possibly inherited from its group).
 fn evaluate_named_constant(
     context: &Context<'_>,
@@ -469,62 +482,19 @@ fn evaluate_named_constant(
     if depth >= 16 || name.is_empty() {
         return None;
     }
-    let resolved = if let Some((alias, constant)) = name.split_once('.') {
-        context
-            .resolver()
-            .imported_symbol_iter(origin, alias)
-            .find(|(_, symbol)| symbol.is_const() && symbol.name == constant)
-            .map(|(path, symbol)| (path.clone(), symbol))
-    } else {
-        context
-            .resolver()
-            .unqualified_symbol(origin, name)
-            .filter(|(_, symbol)| symbol.is_const())
-            .map(|(path, symbol)| (path.clone(), symbol))
-    };
-    let (file, symbol) = resolved?;
-    let span = super::value::declaration_span(context, &file, symbol)?;
-    budget.read(span.len())?;
-    let source = context.workspace().source_slice(&file, span.clone())?;
-    let display = super::value::declaration_in(context, &file, &source, span.start, symbol)?;
-    let substituted = super::value::substitute_iota(display.value?, display.iota);
+    let (file, substituted) = constant_expression(context, origin, name, budget)?;
     if let Some(literal) = super::value::literal(&substituted) {
         return Some(literal.value);
     }
     if let Some(value) = super::value::integer_expression(&substituted) {
         return Some(value.to_string());
     }
-    let trimmed = substituted.trim();
-    evaluate_named_constant(context, &file, trimmed, depth + 1, budget)
-}
-
-/// Resolve a constant by its unqualified or import-qualified name.
-fn resolve_constant<'a>(
-    context: &Context<'a>,
-    origin: &Path,
-    name: &str,
-) -> Option<(std::path::PathBuf, &'a Symbol)> {
-    if let Some((alias, constant)) = name.split_once('.') {
-        context
-            .resolver()
-            .imported_symbol_iter(origin, alias)
-            .find(|(_, symbol)| symbol.is_const() && symbol.name == constant)
-            .map(|(path, symbol)| (path.clone(), symbol))
-    } else {
-        context
-            .resolver()
-            .unqualified_symbol(origin, name)
-            .filter(|(_, symbol)| symbol.is_const())
-            .map(|(path, symbol)| (path.clone(), symbol))
-    }
+    evaluate_named_constant(context, &file, substituted.trim(), depth + 1, budget)
 }
 
 const MAX_STRING_CONSTANT_DEPTH: usize = 16;
 
-/// Evaluate a string constant expression through its named constant
-/// declarations. gopls evaluates every constant expression with go/constant;
-/// string concatenation is the form hover needs here, because gopls always
-/// describes a string constant by its evaluated value.
+/// Evaluate a string constant expression through its named constant declarations.
 fn evaluate_string_constant(
     context: &Context<'_>,
     origin: &Path,
@@ -536,12 +506,7 @@ fn evaluate_string_constant(
         return None;
     }
     super::value::string_expression(expression, depth, budget, &mut |name, next, budget| {
-        let (file, symbol) = resolve_constant(context, origin, name)?;
-        let span = super::value::declaration_span(context, &file, symbol)?;
-        budget.read(span.len())?;
-        let source = context.workspace().source_slice(&file, span.clone())?;
-        let display = super::value::declaration_in(context, &file, &source, span.start, symbol)?;
-        let substituted = super::value::substitute_iota(display.value?, display.iota);
+        let (file, substituted) = constant_expression(context, origin, name, budget)?;
         evaluate_string_constant(context, &file, &substituted, next, budget)
     })
 }

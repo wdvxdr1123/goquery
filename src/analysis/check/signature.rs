@@ -8,6 +8,120 @@ use crate::analysis::engine::types::{LocalFormal, Mode, Operand, TypeId};
 use crate::syntax::{self, Signature};
 
 impl<'a, 'b> RegionChecker<'a, 'b> {
+    fn record_sig_type_param(
+        &mut self,
+        idx: usize,
+        name: &str,
+        span: [u32; 2],
+        tp_ty: Option<TypeId>,
+        dedup_env: bool,
+    ) {
+        if let Some(local_id) = self.region.scopes.definition_at(span[0]) {
+            self.mark_active(local_id);
+            self.record_def(
+                span,
+                ObjectRef::TypeParam {
+                    owner: self.env.type_param_owner,
+                    index: idx as u16,
+                    span,
+                },
+            );
+            if let Some(ty) = tp_ty {
+                self.region.set_local_type(
+                    local_id,
+                    Operand {
+                        mode: Mode::TypeExpr,
+                        ty,
+                        value: None,
+                    },
+                );
+            }
+        }
+        if let Some(ty) = tp_ty
+            && (!dedup_env
+                || !self
+                    .env
+                    .type_param_env
+                    .iter()
+                    .any(|(existing, _)| existing == name))
+        {
+            self.env.type_param_env.push((name.to_string(), ty));
+        }
+    }
+
+    fn record_sig_var(
+        &mut self,
+        sig_slice: &str,
+        sig_base: usize,
+        name_range: Option<&Range<usize>>,
+        kind: VarKind,
+        ty: Option<TypeId>,
+        pending_active: &mut Vec<LocalId>,
+    ) {
+        let Some(name_range) = name_range else {
+            return;
+        };
+        let name = sig_slice.get(name_range.clone()).unwrap_or("");
+        let span = [
+            (sig_base + name_range.start) as u32,
+            (sig_base + name_range.end) as u32,
+        ];
+        if name != "_"
+            && let Some(local_id) = self.region.scopes.definition_at(span[0])
+        {
+            self.record_local_var_entry(local_id, span, kind, ty);
+            pending_active.push(local_id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sig_param_type(
+        &mut self,
+        sig_slice: &str,
+        sig_base: usize,
+        annotation: &Range<usize>,
+        variadic: bool,
+        formals: &[LocalFormal<'_>],
+        recv_ann: Option<&str>,
+    ) -> Option<TypeId> {
+        let ann = sig_slice.get(annotation.clone()).unwrap_or("");
+        if ann.is_empty() {
+            return None;
+        }
+        let (parsed, const_exprs) =
+            self.parse_and_check_sig_type(sig_slice, sig_base, annotation)?;
+        let ty = if formals.is_empty() {
+            self.lower_parsed_type_in_env(
+                ann,
+                sig_base + annotation.start,
+                &parsed,
+                &[],
+                &const_exprs,
+            )
+        } else {
+            let (text, offset) = if variadic {
+                let elem = ann.trim_start_matches("...").trim();
+                (elem, sig_base + annotation.end - elem.len())
+            } else {
+                (ann, sig_base + annotation.start)
+            };
+            self.arena
+                .parse_parameterized(
+                    self.file,
+                    text,
+                    Some(self.file_offset(offset)),
+                    formals,
+                    recv_ann,
+                )
+                .filter(|&ty| self.arena.validate_type(ty).is_some())
+        };
+        if variadic {
+            ty.and_then(|elem| self.arena.slice_type(elem))
+        } else {
+            ty
+        }
+    }
+
     pub(crate) fn populate_signature(&mut self, sig_slice: &str, sig_base: usize, sig: &Signature) {
         let sig_text = |r: &Range<usize>| sig_slice.get(r.start..r.end).unwrap_or("");
         let abs_span = |r: &Range<usize>| [(sig_base + r.start) as u32, (sig_base + r.end) as u32];
@@ -36,9 +150,11 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         if sig.type_parameters.is_empty()
             && let Some(recv) = sig.receiver.first()
         {
-            let recv_params =
-                crate::analysis::engine::scope::receiver_parameters(sig_slice, &recv.annotation);
-            for (idx, r) in recv_params.into_iter().enumerate() {
+            for (idx, r) in
+                crate::analysis::engine::scope::receiver_parameters(sig_slice, &recv.annotation)
+                    .into_iter()
+                    .enumerate()
+            {
                 let name = sig_text(&r);
                 if name.is_empty()
                     || name == "_"
@@ -65,11 +181,11 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
 
         let mut all_constraints_valid = sig.diagnostics.is_empty();
         for tp in &sig.type_parameters {
-            let is_blank = tp.name.as_ref().is_none_or(|nr| {
-                let n = sig_text(nr);
-                n.is_empty() || n == "_"
-            });
-            if is_blank {
+            if tp
+                .name
+                .as_ref()
+                .is_none_or(|nr| matches!(sig_text(nr), "" | "_"))
+            {
                 continue;
             }
             if tp.annotation.is_empty()
@@ -83,39 +199,17 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
             let Some(name_range) = &tp.name else {
                 continue;
             };
-            let span = abs_span(name_range);
             let name = sig_text(name_range);
             if name == "_" || name.is_empty() {
                 continue;
             }
-            let tp_ty = if !all_constraints_valid {
-                None
-            } else {
-                self.arena
-                    .parse_parameterized(self.file, name, None, &formals, None)
-            };
-            if let Some(local_id) = self.region.scopes.definition_at(span[0]) {
-                self.mark_active(local_id);
-                let obj = ObjectRef::TypeParam {
-                    owner: self.env.type_param_owner,
-                    index: idx as u16,
-                    span,
-                };
-                self.record_def(span, obj);
-                if let Some(ty) = tp_ty {
-                    self.region.set_local_type(
-                        local_id,
-                        Operand {
-                            mode: Mode::TypeExpr,
-                            ty,
-                            value: None,
-                        },
-                    );
-                }
-            }
-            if let Some(ty) = tp_ty {
-                self.env.type_param_env.push((name.to_string(), ty));
-            }
+            let tp_ty = all_constraints_valid
+                .then(|| {
+                    self.arena
+                        .parse_parameterized(self.file, name, None, &formals, None)
+                })
+                .flatten();
+            self.record_sig_type_param(idx, name, abs_span(name_range), tp_ty, false);
         }
 
         let recv_refs_valid = recv_ann.is_some()
@@ -124,42 +218,14 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
             });
 
         for (idx, r) in implicit_recv_tps {
-            let span = abs_span(&r);
             let name = sig_text(&r);
-            let tp_ty = if !sig.diagnostics.is_empty() || !recv_refs_valid {
-                None
-            } else {
-                self.arena
-                    .parse_parameterized(self.file, name, None, &formals, recv_ann)
-            };
-            if let Some(local_id) = self.region.scopes.definition_at(span[0]) {
-                self.mark_active(local_id);
-                let obj = ObjectRef::TypeParam {
-                    owner: self.env.type_param_owner,
-                    index: idx as u16,
-                    span,
-                };
-                self.record_def(span, obj);
-                if let Some(ty) = tp_ty {
-                    self.region.set_local_type(
-                        local_id,
-                        Operand {
-                            mode: Mode::TypeExpr,
-                            ty,
-                            value: None,
-                        },
-                    );
-                }
-            }
-            if let Some(ty) = tp_ty
-                && !self
-                    .env
-                    .type_param_env
-                    .iter()
-                    .any(|(existing, _)| existing == name)
-            {
-                self.env.type_param_env.push((name.to_string(), ty));
-            }
+            let tp_ty = (sig.diagnostics.is_empty() && recv_refs_valid)
+                .then(|| {
+                    self.arena
+                        .parse_parameterized(self.file, name, None, &formals, recv_ann)
+                })
+                .flatten();
+            self.record_sig_type_param(idx, name, abs_span(&r), tp_ty, true);
         }
 
         for tr in &sig.type_references {
@@ -202,98 +268,49 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
 
         let mut pending_active: Vec<LocalId> = Vec::new();
         for recv in &sig.receiver {
-            let recv_ty = if let Some(rt) = recv_ann {
-                if !recv_refs_valid {
-                    None
-                } else {
-                    self.arena
-                        .parse_parameterized(
-                            self.file,
-                            rt,
-                            Some(self.file_offset(sig_base + recv.annotation.start)),
-                            &formals,
-                            Some(rt),
-                        )
-                        .filter(|&ty| self.arena.validate_type(ty).is_some())
-                }
-            } else {
-                None
-            };
+            let recv_ty = recv_ann.filter(|_| recv_refs_valid).and_then(|rt| {
+                self.arena
+                    .parse_parameterized(
+                        self.file,
+                        rt,
+                        Some(self.file_offset(sig_base + recv.annotation.start)),
+                        &formals,
+                        Some(rt),
+                    )
+                    .filter(|&ty| self.arena.validate_type(ty).is_some())
+            });
             if recv_ty.is_some()
                 && let Some(rt) = recv_ann
             {
                 self.collect_recv_type_params(rt, &formals);
             }
-            if let Some(name_range) = &recv.name {
-                let name = sig_text(name_range);
-                let span = abs_span(name_range);
-                if name != "_"
-                    && let Some(local_id) = self.region.scopes.definition_at(span[0])
-                {
-                    self.record_local_var_entry(local_id, span, VarKind::Receiver, recv_ty);
-                    pending_active.push(local_id);
-                }
-            }
+            self.record_sig_var(
+                sig_slice,
+                sig_base,
+                recv.name.as_ref(),
+                VarKind::Receiver,
+                recv_ty,
+                &mut pending_active,
+            );
         }
 
         for param in &sig.parameters {
-            let ann = sig_text(&param.annotation);
-            let p_ty = if ann.is_empty() {
-                None
-            } else if let Some((parsed, const_exprs)) =
-                self.parse_and_check_sig_type(sig_slice, sig_base, &param.annotation)
-            {
-                if formals.is_empty() {
-                    let ty = self.lower_parsed_type_in_env(
-                        ann,
-                        sig_base + param.annotation.start,
-                        &parsed,
-                        &[],
-                        &const_exprs,
-                    );
-                    if param.variadic {
-                        ty.and_then(|elem| self.arena.slice_type(elem))
-                    } else {
-                        ty
-                    }
-                } else if param.variadic {
-                    let elem_text = ann.trim_start_matches("...").trim();
-                    self.arena
-                        .parse_parameterized(
-                            self.file,
-                            elem_text,
-                            Some(
-                                self.file_offset(sig_base + param.annotation.end - elem_text.len()),
-                            ),
-                            &formals,
-                            recv_ann,
-                        )
-                        .filter(|&ty| self.arena.validate_type(ty).is_some())
-                        .and_then(|elem| self.arena.slice_type(elem))
-                } else {
-                    self.arena
-                        .parse_parameterized(
-                            self.file,
-                            ann,
-                            Some(self.file_offset(sig_base + param.annotation.start)),
-                            &formals,
-                            recv_ann,
-                        )
-                        .filter(|&ty| self.arena.validate_type(ty).is_some())
-                }
-            } else {
-                None
-            };
-            if let Some(name_range) = &param.name {
-                let name = sig_text(name_range);
-                let span = abs_span(name_range);
-                if name != "_"
-                    && let Some(local_id) = self.region.scopes.definition_at(span[0])
-                {
-                    self.record_local_var_entry(local_id, span, VarKind::Param, p_ty);
-                    pending_active.push(local_id);
-                }
-            }
+            let p_ty = self.lower_sig_param_type(
+                sig_slice,
+                sig_base,
+                &param.annotation,
+                param.variadic,
+                &formals,
+                recv_ann,
+            );
+            self.record_sig_var(
+                sig_slice,
+                sig_base,
+                param.name.as_ref(),
+                VarKind::Param,
+                p_ty,
+                &mut pending_active,
+            );
         }
 
         self.env.result_types.clear();
@@ -302,45 +319,23 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
             .first()
             .is_some_and(|result| result.name.is_some());
         for res in &sig.results {
-            let ann = sig_text(&res.annotation);
-            let r_ty = if ann.is_empty() {
-                None
-            } else if let Some((parsed, const_exprs)) =
-                self.parse_and_check_sig_type(sig_slice, sig_base, &res.annotation)
-            {
-                if formals.is_empty() {
-                    self.lower_parsed_type_in_env(
-                        ann,
-                        sig_base + res.annotation.start,
-                        &parsed,
-                        &[],
-                        &const_exprs,
-                    )
-                } else {
-                    self.arena
-                        .parse_parameterized(
-                            self.file,
-                            ann,
-                            Some(self.file_offset(sig_base + res.annotation.start)),
-                            &formals,
-                            recv_ann,
-                        )
-                        .filter(|&ty| self.arena.validate_type(ty).is_some())
-                }
-            } else {
-                None
-            };
+            let r_ty = self.lower_sig_param_type(
+                sig_slice,
+                sig_base,
+                &res.annotation,
+                false,
+                &formals,
+                recv_ann,
+            );
             self.env.result_types.push(r_ty);
-            if let Some(name_range) = &res.name {
-                let name = sig_text(name_range);
-                let span = abs_span(name_range);
-                if name != "_"
-                    && let Some(local_id) = self.region.scopes.definition_at(span[0])
-                {
-                    self.record_local_var_entry(local_id, span, VarKind::ResultVar, r_ty);
-                    pending_active.push(local_id);
-                }
-            }
+            self.record_sig_var(
+                sig_slice,
+                sig_base,
+                res.name.as_ref(),
+                VarKind::ResultVar,
+                r_ty,
+                &mut pending_active,
+            );
         }
 
         for id in pending_active {
@@ -354,40 +349,31 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         sig_base: usize,
         sig: &Signature,
     ) {
-        let sig_text = |r: &Range<usize>| sig_slice.get(r.start..r.end).unwrap_or("");
-        let abs_span = |r: &Range<usize>| [(sig_base + r.start) as u32, (sig_base + r.end) as u32];
+        let mut parse_list = |params: &[syntax::Parameter]| -> Vec<_> {
+            params
+                .iter()
+                .map(|p| {
+                    (!sig_slice.get(p.annotation.clone()).unwrap_or("").is_empty())
+                        .then(|| self.parse_and_check_sig_type(sig_slice, sig_base, &p.annotation))
+                        .flatten()
+                })
+                .collect()
+        };
+        let param_parsed = parse_list(&sig.parameters);
+        let result_parsed = parse_list(&sig.results);
 
-        let param_parsed: Vec<_> = sig
-            .parameters
-            .iter()
-            .map(|param| {
-                (!sig_text(&param.annotation).is_empty())
-                    .then(|| self.parse_and_check_sig_type(sig_slice, sig_base, &param.annotation))
-                    .flatten()
-            })
-            .collect();
-        let result_parsed: Vec<_> = sig
-            .results
-            .iter()
-            .map(|res| {
-                (!sig_text(&res.annotation).is_empty())
-                    .then(|| self.parse_and_check_sig_type(sig_slice, sig_base, &res.annotation))
-                    .flatten()
-            })
-            .collect();
-
-        let env_pairs = collect_visible_type_env(self.region, &self.env, self.source, sig_base);
-        let env_owned: Vec<(String, TypeId)> = env_pairs
-            .into_iter()
-            .map(|(n, ty)| (n.to_string(), ty))
-            .collect();
+        let env_owned: Vec<(String, TypeId)> =
+            collect_visible_type_env(self.region, &self.env, self.source, sig_base)
+                .into_iter()
+                .map(|(n, ty)| (n.to_string(), ty))
+                .collect();
         let env_refs: Vec<(&str, TypeId)> =
             env_owned.iter().map(|(n, ty)| (n.as_str(), *ty)).collect();
 
         let mut pending_active: Vec<LocalId> = Vec::new();
         for (param, parsed) in sig.parameters.iter().zip(param_parsed) {
-            let ann = sig_text(&param.annotation);
-            let p_ty = if let Some((parsed, const_exprs)) = parsed {
+            let ann = sig_slice.get(param.annotation.clone()).unwrap_or("");
+            let p_ty = parsed.and_then(|(parsed, const_exprs)| {
                 let ty = self.lower_parsed_type_in_env(
                     ann,
                     sig_base + param.annotation.start,
@@ -400,19 +386,15 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 } else {
                     ty
                 }
-            } else {
-                None
-            };
-            if let Some(name_range) = &param.name {
-                let name = sig_text(name_range);
-                let span = abs_span(name_range);
-                if name != "_"
-                    && let Some(local_id) = self.region.scopes.definition_at(span[0])
-                {
-                    self.record_local_var_entry(local_id, span, VarKind::Param, p_ty);
-                    pending_active.push(local_id);
-                }
-            }
+            });
+            self.record_sig_var(
+                sig_slice,
+                sig_base,
+                param.name.as_ref(),
+                VarKind::Param,
+                p_ty,
+                &mut pending_active,
+            );
         }
 
         self.env.result_types.clear();
@@ -421,7 +403,7 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
             .first()
             .is_some_and(|result| result.name.is_some());
         for (res, parsed) in sig.results.iter().zip(result_parsed) {
-            let ann = sig_text(&res.annotation);
+            let ann = sig_slice.get(res.annotation.clone()).unwrap_or("");
             let r_ty = parsed.and_then(|(parsed, const_exprs)| {
                 self.lower_parsed_type_in_env(
                     ann,
@@ -432,16 +414,14 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 )
             });
             self.env.result_types.push(r_ty);
-            if let Some(name_range) = &res.name {
-                let name = sig_text(name_range);
-                let span = abs_span(name_range);
-                if name != "_"
-                    && let Some(local_id) = self.region.scopes.definition_at(span[0])
-                {
-                    self.record_local_var_entry(local_id, span, VarKind::ResultVar, r_ty);
-                    pending_active.push(local_id);
-                }
-            }
+            self.record_sig_var(
+                sig_slice,
+                sig_base,
+                res.name.as_ref(),
+                VarKind::ResultVar,
+                r_ty,
+                &mut pending_active,
+            );
         }
 
         for id in pending_active {

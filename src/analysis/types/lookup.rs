@@ -1,9 +1,63 @@
 //! Bounded field/method lookup sharing visibility, promotion and ambiguity checks.
 use super::eval::TypeEval;
+use super::structure::field_selection;
 use super::ty::CheckMode;
 use super::{MAX_DEPTH, Method, PromotionIndices, Selection, SelectionKind, Ty, TypeId, TypeStore};
 use crate::analysis::engine::obj::{DeclId, MemberDeclId, MethodOrigin, ObjectRef};
 use std::path::Path;
+
+pub(super) fn interface_method_selection<'a>(
+    recv: TypeId,
+    owner: Option<&'a crate::index::IndexedSymbol>,
+    method: &Method<'a>,
+    indices: PromotionIndices,
+    indirect: bool,
+) -> Selection<'a> {
+    Selection {
+        kind: SelectionKind::MethodVal,
+        recv,
+        obj: ObjectRef::Method(MethodOrigin::Interface(MemberDeclId {
+            file: method.origin,
+            owner,
+            selection: method.selection,
+            embedded: false,
+            builtin: method.builtin,
+        })),
+        ty: method.signature,
+        indices,
+        indirect,
+    }
+}
+
+pub(super) fn receiver_matches_declaration<'a>(
+    store: &mut TypeStore<'a>,
+    file: &'a Path,
+    receiver: &str,
+    declaration: DeclId<'a>,
+) -> Option<bool> {
+    if receiver == declaration.symbol.name {
+        return Some(true);
+    }
+    if let Some((f, s)) = store.resolver().resolve_type_declaration(file, receiver)
+        && !s.alias
+        && (f.as_path() != declaration.file || s.start != declaration.symbol.start)
+    {
+        return Some(false);
+    }
+    let mut ty = store.parse(file, receiver).and_then(|t| store.unalias(t))?;
+    if let Ty::Pointer(element) = *store.node(ty)? {
+        ty = store.unalias(element)?;
+    }
+    Some(
+        store
+            .named_info(ty)
+            .is_some_and(|(candidate, _, is_alias)| {
+                !is_alias
+                    && candidate.file == declaration.file
+                    && candidate.symbol.start == declaration.symbol.start
+            }),
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::analysis::engine::types) struct ConcreteMethodMemo {
@@ -185,20 +239,13 @@ impl<'s, 'a> MethodLookup<'s, 'a> {
                 *count += 1;
                 let indices = collect_indices(ctx.steps, ctx.index, None)?;
                 *found = Some(MemberCandidate {
-                    selection: Selection {
-                        kind: SelectionKind::MethodVal,
-                        recv: ctx.recv,
-                        obj: ObjectRef::Method(MethodOrigin::Interface(MemberDeclId {
-                            file: method.origin,
-                            owner,
-                            selection: method.selection,
-                            embedded: false,
-                            builtin: method.builtin,
-                        })),
-                        ty: method.signature,
+                    selection: interface_method_selection(
+                        ctx.recv,
+                        owner,
+                        &method,
                         indices,
-                        indirect: ctx.indirect,
-                    },
+                        ctx.indirect,
+                    ),
                 });
                 break;
             }
@@ -351,31 +398,13 @@ impl<'s, 'a> MethodLookup<'s, 'a> {
                         }
                         self.eval.step()?;
                         let receiver = method.receiver.as_deref()?;
-                        if receiver != declaration.symbol.name {
-                            if let Some((file, symbol)) = self
-                                .store()
-                                .resolver()
-                                .resolve_type_declaration(file, receiver)
-                                && !symbol.alias
-                                && (file.as_path() != declaration.file
-                                    || symbol.start != declaration.symbol.start)
-                            {
-                                continue;
-                            }
-                            let receiver = self.store_mut().parse(file, receiver)?;
-                            let mut receiver = self.store_mut().unalias(receiver)?;
-                            if let Ty::Pointer(element) = *self.store().node(receiver)? {
-                                receiver = self.store_mut().unalias(element)?;
-                            }
-                            let Some((candidate, _, false)) = self.store().named_info(receiver)
-                            else {
-                                continue;
-                            };
-                            if candidate.file != declaration.file
-                                || candidate.symbol.start != declaration.symbol.start
-                            {
-                                continue;
-                            }
+                        if !receiver_matches_declaration(
+                            self.store_mut(),
+                            file,
+                            receiver,
+                            declaration,
+                        )? {
+                            continue;
                         }
                         let (pointer_receiver, sig_opt) = if arguments.is_empty()
                             && let Some(&memo) =
@@ -487,20 +516,14 @@ impl<'s, 'a> MethodLookup<'s, 'a> {
                         count += 1;
                         let indices = collect_indices(&steps, index, Some(leaf_index))?;
                         found = Some(MemberCandidate {
-                            selection: Selection {
-                                kind: SelectionKind::FieldVal,
-                                recv: original_recv,
-                                obj: ObjectRef::Field(MemberDeclId {
-                                    file: field_origin,
-                                    owner: steps[index].owner.map(|d| d.symbol),
-                                    selection: field.selection,
-                                    embedded: field.embedded,
-                                    builtin: false,
-                                }),
-                                ty: field.ty,
+                            selection: field_selection(
+                                original_recv,
+                                field_origin,
+                                steps[index].owner.map(|d| d.symbol),
+                                &field,
                                 indices,
                                 indirect,
-                            },
+                            ),
                         });
                     }
                     if field.embedded {

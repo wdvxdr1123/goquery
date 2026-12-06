@@ -17,11 +17,11 @@ pub(super) fn declaration<'s>(
     declaration_in(context, origin, source, 0, symbol)
 }
 
-pub(super) fn declaration_span(
+fn declaration_group_and_span(
     context: &crate::analysis::query::Context<'_>,
     origin: &std::path::Path,
     symbol: &crate::index::IndexedSymbol,
-) -> Option<std::ops::Range<usize>> {
+) -> Option<(bool, std::ops::Range<usize>)> {
     let group = symbol
         .is_const()
         .then(|| {
@@ -37,7 +37,15 @@ pub(super) fn declaration_span(
     let span = group
         .map(|span| span[0] as usize..span[1] as usize)
         .or_else(|| symbol.declaration())?;
-    (span.len() <= crate::analysis::budget::MAX_BYTES).then_some(span)
+    (span.len() <= crate::analysis::budget::MAX_BYTES).then_some((group.is_some(), span))
+}
+
+pub(super) fn declaration_span(
+    context: &crate::analysis::query::Context<'_>,
+    origin: &std::path::Path,
+    symbol: &crate::index::IndexedSymbol,
+) -> Option<std::ops::Range<usize>> {
+    declaration_group_and_span(context, origin, symbol).map(|(_, span)| span)
 }
 
 pub(super) fn declaration_in<'s>(
@@ -48,27 +56,10 @@ pub(super) fn declaration_in<'s>(
     symbol: &crate::index::IndexedSymbol,
 ) -> Option<Declaration<'s>> {
     use crate::syntax::{DeclSpecKind, StmtKind};
-    let group = symbol
-        .is_const()
-        .then(|| {
-            context
-                .workspace()
-                .files
-                .get(origin)?
-                .constant_groups
-                .iter()
-                .find(|span| span[0] as usize <= symbol.start && symbol.start < span[1] as usize)
-        })
-        .flatten();
-    let span = group
-        .map(|span| span[0] as usize..span[1] as usize)
-        .or_else(|| symbol.declaration())?;
-    if span.len() > crate::analysis::budget::MAX_BYTES {
-        return None;
-    }
+    let (grouped, span) = declaration_group_and_span(context, origin, symbol)?;
     let text =
         source.get(span.start.checked_sub(source_base)?..span.end.checked_sub(source_base)?)?;
-    let parsed = if group.is_some() {
+    let parsed = if grouped {
         crate::syntax::parse_declaration(text)
     } else {
         crate::syntax::parse_decl_spec(
@@ -485,15 +476,11 @@ fn primary(
 fn negate(value: &str, untyped: &Option<&'static str>) -> Option<String> {
     match untyped {
         Some("int") => value.parse::<i64>().ok().map(|value| (-value).to_string()),
-        Some("float") => crate::analysis::query::hover::value::float_value(value)
+        Some("float") => float_value(value)
             .and_then(|_| value.parse::<f64>().ok())
-            .map(negated_float),
+            .map(|v| format_float(-v)),
         _ => None,
     }
-}
-
-fn negated_float(value: f64) -> String {
-    format_float(-value)
 }
 
 /// go/constant's decimal presentation of a float literal.
@@ -532,7 +519,7 @@ fn truncate_constant_string(quoted: String) -> String {
 /// Go `time.Duration.String` presentation of a nanosecond integer.
 pub(super) fn duration_string(nanoseconds: i64) -> String {
     let negative = nanoseconds < 0;
-    let mut value = u128::from(nanoseconds.unsigned_abs());
+    let value = u128::from(nanoseconds.unsigned_abs());
     let sign = if negative { "-" } else { "" };
     if value < 1_000 {
         return format!("{sign}{value}ns");
@@ -544,19 +531,8 @@ pub(super) fn duration_string(nanoseconds: i64) -> String {
         return sub_second(value, 1_000_000, "ms", sign);
     }
     let seconds = value / 1_000_000_000;
-    value %= 1_000_000_000;
+    let fractional = format_fraction(value % 1_000_000_000, 1_000_000_000, 9);
     let (hours, minutes, seconds) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
-    let mut fractional = String::new();
-    if value > 0 {
-        let mut rest = value;
-        for _ in 0..9 {
-            fractional.push(char::from(b'0' + (rest * 10 / 1_000_000_000) as u8));
-            rest = (rest * 10) % 1_000_000_000;
-        }
-        while fractional.ends_with('0') {
-            fractional.pop();
-        }
-    }
     let seconds = if fractional.is_empty() {
         format!("{seconds}")
     } else {
@@ -571,24 +547,29 @@ pub(super) fn duration_string(nanoseconds: i64) -> String {
     }
 }
 
-fn sub_second(mut value: u128, unit: u128, suffix: &str, sign: &str) -> String {
-    let whole = value / unit;
-    value %= unit;
-    if value == 0 {
-        return format!("{sign}{whole}{suffix}");
+fn format_fraction(mut rem: u128, unit: u128, digits: usize) -> String {
+    if rem == 0 {
+        return String::new();
     }
-    let mut fractional = String::new();
-    for _ in 0..3 {
-        fractional.push(char::from(b'0' + (value * 10 / unit) as u8));
-        value = (value * 10) % unit;
+    let mut fractional = String::with_capacity(digits);
+    for _ in 0..digits {
+        fractional.push(char::from(b'0' + (rem * 10 / unit) as u8));
+        rem = (rem * 10) % unit;
     }
     while fractional.ends_with('0') {
         fractional.pop();
     }
-    format!("{sign}{whole}.{fractional}{suffix}")
+    fractional
+}
+
+fn sub_second(value: u128, unit: u128, suffix: &str, sign: &str) -> String {
+    let (whole, fractional) = (value / unit, format_fraction(value % unit, unit, 3));
+    if fractional.is_empty() {
+        format!("{sign}{whole}{suffix}")
+    } else {
+        format!("{sign}{whole}.{fractional}{suffix}")
+    }
 }
 
 /// Go `strconv.Quote` rendering of a decoded string constant.
-pub(super) fn quote_bytes(value: &[u8]) -> String {
-    crate::syntax::quote_bytes(value)
-}
+pub(super) use crate::syntax::quote_bytes;

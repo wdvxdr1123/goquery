@@ -1,8 +1,12 @@
 //! Accessible member-set and implementation method-set enumeration (`methodset.go`).
-use super::lookup::{Step, collect_indices, has_owner_cycle};
+use super::lookup::{
+    Step, collect_indices, has_owner_cycle, interface_method_selection,
+    receiver_matches_declaration,
+};
+use super::structure::field_selection;
 use super::ty::CheckMode;
 use super::{MAX_DEPTH, MethodLookup, Selection, SelectionKind, Ty, TypeArena, TypeId};
-use crate::analysis::engine::obj::{DeclId, MemberDeclId, MethodOrigin, ObjectRef};
+use crate::analysis::engine::obj::{DeclId, MethodOrigin, ObjectRef};
 use crate::fxhash::FxHashSet;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -336,20 +340,14 @@ impl<'a> TypeArena<'a> {
                             || self.same_field_package(field_origin, origin)?)
                     {
                         let indices = collect_indices(&steps, index, Some(leaf_index))?;
-                        let selection = Selection {
-                            kind: SelectionKind::FieldVal,
-                            recv: original_recv,
-                            obj: ObjectRef::Field(MemberDeclId {
-                                file: field_origin,
-                                owner: steps[index].owner.map(|d| d.symbol),
-                                selection: field.selection,
-                                embedded: field.embedded,
-                                builtin: false,
-                            }),
-                            ty: field.ty,
+                        let selection = field_selection(
+                            original_recv,
+                            field_origin,
+                            steps[index].owner.map(|d| d.symbol),
+                            &field,
                             indices,
                             indirect,
-                        };
+                        );
                         record_level_candidate(
                             &resolved,
                             &mut level_map,
@@ -411,20 +409,7 @@ impl<'a> TypeArena<'a> {
                     || self.same_field_package(method.origin, origin)?)
             {
                 let indices = collect_indices(steps, index, None)?;
-                let selection = Selection {
-                    kind: SelectionKind::MethodVal,
-                    recv,
-                    obj: ObjectRef::Method(MethodOrigin::Interface(MemberDeclId {
-                        file: method.origin,
-                        owner,
-                        selection: method.selection,
-                        embedded: false,
-                        builtin: method.builtin,
-                    })),
-                    ty: method.signature,
-                    indices,
-                    indirect,
-                };
+                let selection = interface_method_selection(recv, owner, &method, indices, indirect);
                 let name = self.member_name(&method.name, method.origin, name_bytes)?;
                 record_level_candidate(resolved, level_map, name, Some(selection));
             }
@@ -440,29 +425,8 @@ impl<'a> TypeArena<'a> {
         arguments: &[TypeId],
     ) -> Option<(TypeId, bool)> {
         let receiver_str = method.receiver.as_deref()?;
-        if receiver_str != declaration.symbol.name {
-            if let Some((f, s)) = self.resolver().resolve_type_declaration(file, receiver_str)
-                && !s.alias
-                && (f.as_path() != declaration.file || s.start != declaration.symbol.start)
-            {
-                return None;
-            }
-            let recv_ty = self
-                .parse(file, receiver_str)
-                .and_then(|t| self.unalias(t))?;
-            let recv_base = if let Ty::Pointer(element) = *self.node(recv_ty)? {
-                self.unalias(element)?
-            } else {
-                recv_ty
-            };
-            let Some((candidate, _, false)) = self.named_info(recv_base) else {
-                return None;
-            };
-            if candidate.file != declaration.file
-                || candidate.symbol.start != declaration.symbol.start
-            {
-                return None;
-            }
+        if !receiver_matches_declaration(self, file, receiver_str, declaration)? {
+            return None;
         }
         let header = self.env_cache.method_header(
             self.workspace,

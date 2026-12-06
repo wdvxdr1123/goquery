@@ -267,12 +267,9 @@ impl Workspace {
                     {
                         self.file_documents(&file)
                     } else {
-                        let current = self.files.get(&file).map(declaration_snapshot);
-                        let probes =
-                            changed_declaration_probes(previous.as_ref(), current.as_ref());
-                        self.changed_documents(
-                            std::slice::from_ref(&file),
-                            probes.as_deref(),
+                        self.documents_after_decl_change(
+                            &file,
+                            previous.as_ref(),
                             MAX_CHANGE_IMPORTERS,
                         )
                     }
@@ -296,12 +293,9 @@ impl Workspace {
                     {
                         Vec::new()
                     } else {
-                        let current = self.files.get(&file).map(declaration_snapshot);
-                        let probes =
-                            changed_declaration_probes(previous.as_ref(), current.as_ref());
-                        self.changed_documents(
-                            std::slice::from_ref(&file),
-                            probes.as_deref(),
+                        self.documents_after_decl_change(
+                            &file,
+                            previous.as_ref(),
                             MAX_CHANGE_IMPORTERS,
                         )
                     }
@@ -333,17 +327,9 @@ impl Workspace {
                 } else {
                     let previous = self.files.get(&file).map(declaration_snapshot);
                     self.reindex(&file);
-                    let current = self.files.get(&file).map(declaration_snapshot);
-                    let probes = if previous.as_ref().map(|previous| previous.fingerprint)
-                        == current.as_ref().map(|current| current.fingerprint)
-                    {
-                        Some(Vec::new())
-                    } else {
-                        changed_declaration_probes(previous.as_ref(), current.as_ref())
-                    };
-                    self.changed_documents(
-                        std::slice::from_ref(&file),
-                        probes.as_deref(),
+                    self.documents_after_decl_change(
+                        &file,
+                        previous.as_ref(),
                         MAX_REFRESH_DOCUMENTS,
                     )
                 }
@@ -429,6 +415,25 @@ impl Workspace {
             );
         }
         Ok(ChangeOutcome { diagnostics })
+    }
+
+    fn documents_after_decl_change(
+        &self,
+        file: &PathBuf,
+        previous: Option<&DeclarationSnapshot>,
+        importer_limit: usize,
+    ) -> Vec<PathBuf> {
+        let current = self.files.get(file).map(declaration_snapshot);
+        let probes = if previous.map(|p| p.fingerprint) == current.as_ref().map(|c| c.fingerprint) {
+            Some(Vec::new())
+        } else {
+            changed_declaration_probes(previous, current.as_ref())
+        };
+        self.changed_documents(
+            std::slice::from_ref(file),
+            probes.as_deref(),
+            importer_limit,
+        )
     }
 
     /// Just `file` when it is open.
@@ -698,27 +703,12 @@ impl Workspace {
         }
     }
 
-    fn indexed_file_from(
+    pub(super) fn build_file_stub(
         &self,
         file: &Path,
         source: &str,
         stamp: Option<index::DiskStamp>,
     ) -> Option<IndexedFile> {
-        if file.extension().is_none_or(|extension| extension != "go") {
-            return None;
-        }
-        if !self.discoverable(file) {
-            return None;
-        }
-        let name = file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if !self.build_target.matches_filename(name)
-            || self.build_target.matches_file(name, source) != Ok(true)
-        {
-            return None;
-        }
         let mut stub = index::index_source(source);
         stub.build_targets = self.build_membership(file, source);
         stub.stamp = stamp.or_else(|| index::DiskStamp::of(file));
@@ -737,30 +727,37 @@ impl Workspace {
         Some(stub)
     }
 
+    fn indexed_file_from(
+        &self,
+        file: &Path,
+        source: &str,
+        stamp: Option<index::DiskStamp>,
+    ) -> Option<IndexedFile> {
+        if file.extension().is_none_or(|extension| extension != "go") || !self.discoverable(file) {
+            return None;
+        }
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !self.build_target.matches_filename(name)
+            || self.build_target.matches_file(name, source) != Ok(true)
+        {
+            return None;
+        }
+        self.build_file_stub(file, source, stamp)
+    }
+
     /// Index an open buffer outside the build/discovery scope (gopls' orphaned
     /// file). The file still gets import identities so local selectors
     /// can resolve, but it never joins package-wide scans.
     fn detached_file_from(&self, file: &Path, source: &str) -> Option<IndexedFile> {
-        if file.extension().is_none_or(|extension| extension != "go") {
+        if file.extension().is_none_or(|extension| extension != "go")
+            || source.len() as u64 > index::MAX_FILE_BYTES
+        {
             return None;
         }
-        if source.len() as u64 > index::MAX_FILE_BYTES {
-            return None;
-        }
-        let mut stub = index::index_source(source);
-        stub.build_targets = self.build_membership(file, source);
-        stub.stamp = index::DiskStamp::of(file);
-        if self.cgo_disabled && stub.imports.iter().any(|import| import.path == "C") {
-            return None;
-        }
-        let mut rewritten = false;
-        for import in &mut stub.imports {
-            rewritten |= self.sdk_import_identity(file, &mut import.path);
-        }
-        if rewritten {
-            stub.rebuild_import_filter();
-        }
-        Some(stub)
+        self.build_file_stub(file, source, None)
     }
 
     /// Load the orphan package view for a detached open buffer: active sibling

@@ -3,9 +3,18 @@ use crate::syntax::{Lexer, Token, TokenKind};
 use std::iter::Peekable;
 use std::ops::Range;
 
+#[derive(Clone)]
 pub(crate) struct ImportSpec {
     pub(crate) alias: Option<Range<usize>>,
     pub(crate) path: Range<usize>,
+}
+
+impl ImportSpec {
+    pub(crate) fn start(&self) -> usize {
+        self.alias
+            .as_ref()
+            .map_or(self.path.start, |alias| alias.start)
+    }
 }
 
 pub(super) fn import_spec<I: Iterator<Item = Token>>(

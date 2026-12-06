@@ -303,31 +303,17 @@ impl Backend {
             .unwrap_or(false)
     }
 
-    /// Queue initial file-watch registration off the notification handler.
-    /// A client can send requests before replying to `client/registerCapability`.
-    /// Keep the registration off the FIFO handler to avoid blocking that burst.
-    fn spawn_register_watched_files(&self) {
+    /// Queue file-watch registration off the notification handler so clients
+    /// can send requests without blocking on `client/registerCapability`.
+    fn spawn_watch_registration(&self, replace: bool) {
         let client = self.client.clone();
         let registered = Arc::clone(&self.watched_files_registered);
         tokio::spawn(async move {
             let mut registered = registered.lock().await;
             if *registered {
-                return;
-            }
-            *registered = register_watched_files(&client).await;
-        });
-    }
-
-    /// Clients may scope a file-watch registration to the workspace folders that
-    /// existed when it was created. After folders change, replace the
-    /// registration off the notification handler so newly added folders are
-    /// watched too without blocking stdin.
-    fn spawn_re_register_watched_files(&self) {
-        let client = self.client.clone();
-        let registered = Arc::clone(&self.watched_files_registered);
-        tokio::spawn(async move {
-            let mut registered = registered.lock().await;
-            if *registered {
+                if !replace {
+                    return;
+                }
                 let unregistration = lsp::Unregistration {
                     id: WATCHED_FILES_REGISTRATION_ID.into(),
                     method: "workspace/didChangeWatchedFiles".into(),
@@ -592,7 +578,7 @@ impl LanguageServer for Backend {
             );
             return;
         }
-        self.spawn_register_watched_files();
+        self.spawn_watch_registration(false);
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -711,7 +697,7 @@ impl LanguageServer for Backend {
             return;
         }
         if self.watched_files_dynamic().await {
-            self.spawn_re_register_watched_files();
+            self.spawn_watch_registration(true);
         }
     }
 
@@ -734,7 +720,7 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::GotoDefinitionParams,
     ) -> Result<Option<lsp::GotoDefinitionResponse>> {
-        self.document(params, |params| DocumentQuery::Definition(params))
+        self.document(params, |p| DocumentQuery::Definition(p))
             .await
     }
 
@@ -742,7 +728,7 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::request::GotoDeclarationParams,
     ) -> Result<Option<lsp::request::GotoDeclarationResponse>> {
-        self.document(params, |params| DocumentQuery::Declaration(params))
+        self.document(params, |p| DocumentQuery::Declaration(p))
             .await
     }
 
@@ -750,20 +736,19 @@ impl LanguageServer for Backend {
         &self,
         params: GotoImplementationParams,
     ) -> Result<Option<GotoImplementationResponse>> {
-        self.document(params, |params| DocumentQuery::Implementation(params))
+        self.document(params, |p| DocumentQuery::Implementation(p))
             .await
     }
 
     async fn hover(&self, params: lsp::HoverParams) -> Result<Option<lsp::Hover>> {
-        self.document(params, |params| DocumentQuery::Hover(params))
-            .await
+        self.document(params, |p| DocumentQuery::Hover(p)).await
     }
 
     async fn document_highlight(
         &self,
         params: lsp::DocumentHighlightParams,
     ) -> Result<Option<Vec<lsp::DocumentHighlight>>> {
-        self.document(params, |params| DocumentQuery::DocumentHighlight(params))
+        self.document(params, |p| DocumentQuery::DocumentHighlight(p))
             .await
     }
 
@@ -782,7 +767,7 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::DocumentFormattingParams,
     ) -> Result<Option<Vec<lsp::TextEdit>>> {
-        self.document(params, |params| DocumentQuery::Formatting(params))
+        self.document(params, |p| DocumentQuery::Formatting(p))
             .await
     }
 
@@ -790,10 +775,6 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::DocumentLinkParams,
     ) -> Result<Option<Vec<lsp::DocumentLink>>> {
-        // tower-lsp fixes this return type to its own lsp-types `DocumentLink`.
-        // Its upstream `target` is `Option<Url>`, which rejects gopls targets such
-        // as `https://::1` and normalizes host case/IDN/trailing slashes; the
-        // workspace patch keeps the exact wire string (`Option<String>`).
         self.document(params, |_| DocumentQuery::DocumentLink).await
     }
 
@@ -801,7 +782,7 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::CodeActionParams,
     ) -> Result<Option<lsp::CodeActionResponse>> {
-        self.document(params, |params| DocumentQuery::CodeAction(params))
+        self.document(params, |p| DocumentQuery::CodeAction(p))
             .await
     }
 
@@ -809,25 +790,24 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::TextDocumentPositionParams,
     ) -> Result<Option<lsp::PrepareRenameResponse>> {
-        self.document(params, |params| DocumentQuery::PrepareRename(params))
+        self.document(params, |p| DocumentQuery::PrepareRename(p))
             .await
     }
 
     async fn rename(&self, params: lsp::RenameParams) -> Result<Option<lsp::WorkspaceEdit>> {
-        self.document(params, |params| DocumentQuery::Rename(params))
-            .await
+        self.document(params, |p| DocumentQuery::Rename(p)).await
     }
 
     async fn goto_type_definition(
         &self,
         params: GotoTypeDefinitionParams,
     ) -> Result<Option<GotoTypeDefinitionResponse>> {
-        self.document(params, |params| DocumentQuery::TypeDefinition(params))
+        self.document(params, |p| DocumentQuery::TypeDefinition(p))
             .await
     }
 
     async fn references(&self, params: lsp::ReferenceParams) -> Result<Option<Vec<lsp::Location>>> {
-        self.document(params, |params| DocumentQuery::References(params))
+        self.document(params, |p| DocumentQuery::References(p))
             .await
     }
 
@@ -835,7 +815,7 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::CompletionParams,
     ) -> Result<Option<lsp::CompletionResponse>> {
-        self.document(params, |params| DocumentQuery::Completion(params))
+        self.document(params, |p| DocumentQuery::Completion(p))
             .await
     }
 
@@ -843,7 +823,7 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::SignatureHelpParams,
     ) -> Result<Option<lsp::SignatureHelp>> {
-        self.document(params, |params| DocumentQuery::SignatureHelp(params))
+        self.document(params, |p| DocumentQuery::SignatureHelp(p))
             .await
     }
 
@@ -858,8 +838,6 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::SemanticTokensParams,
     ) -> Result<Option<lsp::SemanticTokensResult>> {
-        // We only return complete tokens. Decoding the untagged result enum
-        // first builds a second serde Content array for the entire token stream.
         let tokens: Option<lsp::SemanticTokens> = self
             .document(params, |_| DocumentQuery::SemanticTokens)
             .await?;
@@ -871,7 +849,7 @@ impl LanguageServer for Backend {
         params: lsp::SemanticTokensRangeParams,
     ) -> Result<Option<lsp::SemanticTokensRangeResult>> {
         let tokens: Option<lsp::SemanticTokens> = self
-            .document(params, |params| DocumentQuery::SemanticTokensRange(params))
+            .document(params, |p| DocumentQuery::SemanticTokensRange(p))
             .await?;
         Ok(tokens.map(lsp::SemanticTokensRangeResult::Tokens))
     }
@@ -880,15 +858,14 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::WorkspaceSymbolParams,
     ) -> Result<Option<Vec<lsp::SymbolInformation>>> {
-        self.relation(params, |params| Query::WorkspaceSymbols(params))
-            .await
+        self.relation(params, |p| Query::WorkspaceSymbols(p)).await
     }
 
     async fn prepare_call_hierarchy(
         &self,
         params: lsp::CallHierarchyPrepareParams,
     ) -> Result<Option<Vec<lsp::CallHierarchyItem>>> {
-        self.document(params, |params| DocumentQuery::PrepareCallHierarchy(params))
+        self.document(params, |p| DocumentQuery::PrepareCallHierarchy(p))
             .await
     }
 
@@ -896,27 +873,23 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::CallHierarchyIncomingCallsParams,
     ) -> Result<Option<Vec<lsp::CallHierarchyIncomingCall>>> {
-        self.relation(params, |params| {
-            Query::Calls(CallDirection::Incoming, params)
-        })
-        .await
+        self.relation(params, |p| Query::Calls(CallDirection::Incoming, p))
+            .await
     }
 
     async fn outgoing_calls(
         &self,
         params: lsp::CallHierarchyOutgoingCallsParams,
     ) -> Result<Option<Vec<lsp::CallHierarchyOutgoingCall>>> {
-        self.relation(params, |params| {
-            Query::Calls(CallDirection::Outgoing, params)
-        })
-        .await
+        self.relation(params, |p| Query::Calls(CallDirection::Outgoing, p))
+            .await
     }
 
     async fn prepare_type_hierarchy(
         &self,
         params: lsp::TypeHierarchyPrepareParams,
     ) -> Result<Option<Vec<lsp::TypeHierarchyItem>>> {
-        self.document(params, |params| DocumentQuery::PrepareTypeHierarchy(params))
+        self.document(params, |p| DocumentQuery::PrepareTypeHierarchy(p))
             .await
     }
 
@@ -924,19 +897,15 @@ impl LanguageServer for Backend {
         &self,
         params: lsp::TypeHierarchySupertypesParams,
     ) -> Result<Option<Vec<lsp::TypeHierarchyItem>>> {
-        self.relation(params, |params| {
-            Query::Types(TypeDirection::Supertypes, params)
-        })
-        .await
+        self.relation(params, |p| Query::Types(TypeDirection::Supertypes, p))
+            .await
     }
 
     async fn subtypes(
         &self,
         params: lsp::TypeHierarchySubtypesParams,
     ) -> Result<Option<Vec<lsp::TypeHierarchyItem>>> {
-        self.relation(params, |params| {
-            Query::Types(TypeDirection::Subtypes, params)
-        })
-        .await
+        self.relation(params, |p| Query::Types(TypeDirection::Subtypes, p))
+            .await
     }
 }

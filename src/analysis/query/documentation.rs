@@ -400,7 +400,7 @@ pub(crate) fn text(source: &str, spans: &[Range<usize>]) -> Option<String> {
     (!text.is_empty() && text.len() <= MAX_COMMENT_BYTES).then_some(text)
 }
 
-fn directive(line: &str) -> bool {
+pub(crate) fn directive(line: &str) -> bool {
     if ["line ", "extern ", "export "]
         .iter()
         .any(|prefix| line.starts_with(prefix))

@@ -186,6 +186,50 @@ impl Workspace {
         package_path(root, import)
     }
 
+    fn sdk_has_nested_go_mod(&self, root: &Path, directory: &Path) -> bool {
+        directory
+            .ancestors()
+            .take_while(|path| *path != root)
+            .any(|path| {
+                path.join("go.mod").is_file()
+                    && !(path == root.join("cmd")
+                        && self.modules.get(path).is_some_and(|module| module == "cmd"))
+            })
+    }
+
+    fn index_sdk_directory(
+        &mut self,
+        root: &Path,
+        directory: &Path,
+        next: &mut VecDeque<PathBuf>,
+    ) -> Option<usize> {
+        if self.sdk_has_nested_go_mod(root, directory) {
+            return None;
+        }
+        let entries = fs::read_dir(directory).ok()?;
+        // `discoverable` admits production files in a known SDK directory.
+        self.sdk_packages.insert(directory.to_path_buf());
+        let mut loaded = 0usize;
+        for entry in entries.filter_map(Result::ok) {
+            let file = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                || file.extension().is_none_or(|extension| extension != "go")
+            {
+                continue;
+            }
+            if let Some(stub) = self.indexed_file(&file) {
+                next.extend(
+                    stub.imports
+                        .iter()
+                        .filter_map(|import| self.sdk_dependency(root, &file, &import.path)),
+                );
+                self.files.insert(file, stub);
+                loaded += 1;
+            }
+        }
+        Some(loaded)
+    }
+
     pub(super) fn load_sdk(&mut self) {
         let Some(root) = self.sdk_source_root().map(Path::to_path_buf) else {
             return;
@@ -225,37 +269,7 @@ impl Workspace {
                 eprintln!("standard-library dependency limit exceeded (1024 packages)");
                 break;
             }
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            if directory
-                .ancestors()
-                .take_while(|path| *path != root)
-                .any(|path| {
-                    path.join("go.mod").is_file()
-                        && !(path == root.join("cmd")
-                            && self.modules.get(path).is_some_and(|module| module == "cmd"))
-                })
-            {
-                continue;
-            }
-            self.sdk_packages.insert(directory.clone());
-            for entry in entries.filter_map(Result::ok) {
-                let file = entry.path();
-                if !entry.file_type().is_ok_and(|kind| kind.is_file())
-                    || file.extension().is_none_or(|extension| extension != "go")
-                {
-                    continue;
-                }
-                if let Some(stub) = self.indexed_file(&file) {
-                    pending.extend(
-                        stub.imports
-                            .iter()
-                            .filter_map(|import| self.sdk_dependency(&root, &file, &import.path)),
-                    );
-                    self.files.insert(file, stub);
-                }
-            }
+            let _ = self.index_sdk_directory(&root, &directory, &mut pending);
         }
         self.rebuild_package_names();
     }
@@ -273,21 +287,7 @@ impl Workspace {
         previous: HashSet<PathBuf>,
     ) -> (usize, usize, usize) {
         let Some(root) = self.sdk_source_root().map(Path::to_path_buf) else {
-            let stale: Vec<PathBuf> = self
-                .files
-                .keys()
-                .filter(|file| {
-                    file.parent()
-                        .is_some_and(|parent| previous.contains(parent))
-                        && !self.nested_files.contains(*file)
-                        && !self.roots.iter().any(|root| file.starts_with(root))
-                })
-                .cloned()
-                .collect();
-            let pruned = stale.len();
-            for file in stale {
-                self.files.remove(&file);
-            }
+            let (_, pruned) = self.prune_unreached_packages(&previous, &HashSet::new());
             self.sdk_packages.clear();
             self.rebuild_package_names();
             return (0, 0, pruned);
@@ -363,65 +363,11 @@ impl Workspace {
                 // Loaded before with no indexable source: keep the empty package.
                 continue;
             }
-            if directory
-                .ancestors()
-                .take_while(|path| *path != root)
-                .any(|path| {
-                    path.join("go.mod").is_file()
-                        && !(path == root.join("cmd")
-                            && self.modules.get(path).is_some_and(|module| module == "cmd"))
-                })
-            {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            // `discoverable` admits production files in a known SDK directory.
-            self.sdk_packages.insert(directory);
-            let mut next = Vec::new();
-            for entry in entries.filter_map(Result::ok) {
-                let file = entry.path();
-                if !entry.file_type().is_ok_and(|kind| kind.is_file())
-                    || file.extension().is_none_or(|extension| extension != "go")
-                {
-                    continue;
-                }
-                if let Some(stub) = self.indexed_file(&file) {
-                    next.extend(
-                        stub.imports
-                            .iter()
-                            .filter_map(|import| self.sdk_dependency(&root, &file, &import.path)),
-                    );
-                    self.files.insert(file, stub);
-                    loaded += 1;
-                }
-            }
-            pending.extend(next);
+            loaded += self
+                .index_sdk_directory(&root, &directory, &mut pending)
+                .unwrap_or(0);
         }
-        let stale: Vec<PathBuf> = self
-            .files
-            .keys()
-            .filter(|file| {
-                file.parent()
-                    .is_some_and(|parent| previous.contains(parent) && !reachable.contains(parent))
-                    && !self.nested_files.contains(*file)
-                    && !self.roots.iter().any(|root| file.starts_with(root))
-            })
-            .cloned()
-            .collect();
-        let pruned = stale.len();
-        for file in stale {
-            self.files.remove(&file);
-        }
-        let retained = self
-            .files
-            .keys()
-            .filter(|file| {
-                file.parent()
-                    .is_some_and(|parent| previous.contains(parent) && reachable.contains(parent))
-            })
-            .count();
+        let (retained, pruned) = self.prune_unreached_packages(&previous, &reachable);
         self.sdk_packages = reachable;
         self.rebuild_package_names();
         (retained, loaded, pruned)

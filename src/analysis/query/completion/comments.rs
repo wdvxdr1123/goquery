@@ -132,7 +132,7 @@ pub(crate) fn comments(source: &str, targets: &[Target], mut budget: usize) -> V
                 let content = if let Some(line) = comment.strip_prefix("//") {
                     if let Some(line) = line.strip_prefix(' ') {
                         line
-                    } else if directive(line) {
+                    } else if crate::analysis::query::documentation::directive(line) {
                         continue;
                     } else {
                         line
@@ -155,24 +155,4 @@ pub(crate) fn comments(source: &str, targets: &[Target], mut budget: usize) -> V
             (!text.is_empty()).then_some(text)
         })
         .collect()
-}
-
-fn directive(line: &str) -> bool {
-    if ["line ", "extern ", "export "]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
-    {
-        return true;
-    }
-    let Some((prefix, suffix)) = line.split_once(':') else {
-        return false;
-    };
-    !prefix.is_empty()
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && suffix
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }

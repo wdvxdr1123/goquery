@@ -567,9 +567,14 @@ fn local_constant(
     .into()
 }
 
-/// Scans after a declared variable/parameter name (`a, b T`) to locate its trailing type annotation.
-fn annotation_after_decl_name(source: &str, name_end: usize) -> Option<&str> {
-    let tail = source.get(name_end..name_end.saturating_add(4096).min(source.len()))?;
+/// Scans after a declared name (`a, b T`) to locate its trailing type or constraint.
+fn trailing_after_decl_name(
+    source: &str,
+    name_end: usize,
+    limit: usize,
+    constraint: bool,
+) -> Option<&str> {
+    let tail = source.get(name_end..name_end.saturating_add(limit).min(source.len()))?;
     let mut tokens = crate::syntax::Lexer::new(tail).peekable();
     while tokens
         .peek()
@@ -581,45 +586,46 @@ fn annotation_after_decl_name(source: &str, name_end: usize) -> Option<&str> {
         }
     }
     let first = tokens.peek()?;
-    if matches!(
-        first.kind,
-        TokenKind::Assign | TokenKind::RParen | TokenKind::Semicolon | TokenKind::RBrace
-    ) {
+    if !constraint
+        && matches!(
+            first.kind,
+            TokenKind::Assign | TokenKind::RParen | TokenKind::Semicolon | TokenKind::RBrace
+        )
+    {
         return None;
     }
     let start = name_end + first.span.start;
     let mut depth = 0usize;
     let mut end = start;
     for tok in tokens {
-        if matches!(
-            tok.kind,
-            TokenKind::LParen | TokenKind::LBrack | TokenKind::LBrace
-        ) {
-            depth += 1;
-        } else if depth > 0
-            && matches!(
-                tok.kind,
-                TokenKind::RParen | TokenKind::RBrack | TokenKind::RBrace
-            )
-        {
-            depth -= 1;
-        } else if depth == 0
-            && matches!(
-                tok.kind,
-                TokenKind::Assign
-                    | TokenKind::Comma
-                    | TokenKind::RParen
-                    | TokenKind::Semicolon
-                    | TokenKind::LBrace
-            )
-        {
-            break;
+        match tok.kind {
+            TokenKind::RBrack | TokenKind::Comma if constraint && depth == 0 => break,
+            TokenKind::Assign
+            | TokenKind::Comma
+            | TokenKind::RParen
+            | TokenKind::Semicolon
+            | TokenKind::LBrace
+                if !constraint && depth == 0 =>
+            {
+                break;
+            }
+            TokenKind::LParen | TokenKind::LBrack | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBrack | TokenKind::RBrace if depth > 0 => depth -= 1,
+            _ => {}
         }
         end = name_end + tok.span.end;
     }
     (start < end)
-        .then(|| source.get(start..end).map(str::trim_end))
+        .then(|| {
+            source
+                .get(start..end)
+                .map(if constraint { str::trim } else { str::trim_end })
+        })
         .flatten()
+}
+
+fn annotation_after_decl_name(source: &str, name_end: usize) -> Option<&str> {
+    trailing_after_decl_name(source, name_end, 4096, false)
 }
 
 fn local_type_annotation(source: &str, name_end: usize) -> Option<&str> {
@@ -661,42 +667,7 @@ fn local_type_annotation(source: &str, name_end: usize) -> Option<&str> {
 }
 
 fn type_parameter_constraint_after(source: &str, name_end: usize) -> Option<&str> {
-    let tail = source.get(
-        name_end
-            ..name_end
-                .saturating_add(MAX_SIGNATURE_BYTES)
-                .min(source.len()),
-    )?;
-    let mut tokens = crate::syntax::Lexer::new(tail).peekable();
-    while tokens
-        .peek()
-        .is_some_and(|tok| tok.kind == TokenKind::Comma)
-    {
-        tokens.next();
-        if tokens.next()?.kind != TokenKind::Ident {
-            return None;
-        }
-    }
-    let first = tokens.peek()?;
-    let start = name_end + first.span.start;
-    let mut depth = 0usize;
-    let mut end = start;
-    for tok in tokens {
-        match tok.kind {
-            TokenKind::LParen | TokenKind::LBrack | TokenKind::LBrace => depth += 1,
-            TokenKind::RParen | TokenKind::RBrace if depth > 0 => depth -= 1,
-            TokenKind::RBrack => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            TokenKind::Comma if depth == 0 => break,
-            _ => {}
-        }
-        end = name_end + tok.span.end;
-    }
-    (start < end).then(|| source[start..end].trim())
+    trailing_after_decl_name(source, name_end, MAX_SIGNATURE_BYTES, true)
 }
 
 pub(super) fn member_id(
@@ -901,43 +872,59 @@ fn field_tag(declaration: &str, annotation_end: usize) -> Option<String> {
     rest.get(token.span).map(str::to_owned)
 }
 
-fn member_link(
+pub(super) fn hover_link(
     context: &Context<'_>,
-    member: MemberDescription<'_>,
-    owner_name: &str,
+    origin: &Path,
+    exported: &[&str],
+    symbol: String,
+    anchor: String,
+    suppress_same_dir_test: bool,
 ) -> Option<HoverLink> {
-    let workspace = context.workspace();
-    if !crate::syntax::is_exported_name(member.name) || !crate::syntax::is_exported_name(owner_name)
+    if !exported
+        .iter()
+        .all(|name| crate::syntax::is_exported_name(name))
+        || origin.file_name()?.to_string_lossy().ends_with("_test.go")
+        || gopls_test_view_link(context)
+        || platform_test_variant(context)
     {
-        return None;
-    }
-    if member
-        .file
-        .file_name()?
-        .to_string_lossy()
-        .ends_with("_test.go")
-    {
-        return None;
-    }
-    if gopls_test_view_link(context) || platform_test_variant(context) {
         return None;
     }
     let consumer = context.file();
     if consumer
         .file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with("_test.go"))
-        && super::same_package(context, consumer, member.file)
+        && (super::same_package(context, consumer, origin)
+            || (suppress_same_dir_test
+                && consumer.parent() == origin.parent()
+                && context.workspace().orphan_view_target(consumer).is_none()))
     {
         return None;
     }
     Some(HoverLink {
-        symbol: format!(
-            "({}.{}).{}",
-            workspace.files[member.file].package, owner_name, member.name
-        ),
-        path: link_import_path(workspace, member.file)?,
-        anchor: format!("{owner_name}.{}", member.name),
+        symbol,
+        path: link_import_path(context.workspace(), origin)?,
+        anchor,
     })
+}
+
+fn member_link(
+    context: &Context<'_>,
+    member: MemberDescription<'_>,
+    owner_name: &str,
+) -> Option<HoverLink> {
+    hover_link(
+        context,
+        member.file,
+        &[member.name, owner_name],
+        format!(
+            "({}.{}).{}",
+            context.workspace().files[member.file].package,
+            owner_name,
+            member.name
+        ),
+        format!("{owner_name}.{}", member.name),
+        false,
+    )
 }
 
 /// Import path as rendered in pkg.go.dev links: dependency modules keep their
@@ -972,34 +959,7 @@ pub(super) fn package_link(
     name: &str,
     symbol: String,
 ) -> Option<HoverLink> {
-    let workspace = context.workspace();
-    if !crate::syntax::is_exported_name(name) {
-        return None;
-    }
-    if origin.file_name()?.to_string_lossy().ends_with("_test.go") {
-        return None;
-    }
-    if gopls_test_view_link(context) || platform_test_variant(context) {
-        return None;
-    }
-    // gopls resolves objects through a test variant package (ForTest), whose
-    // declaration links are suppressed. The package under test (same directory)
-    // is loaded as its test variant even from a separate `_test` package.
-    let consumer = context.file();
-    if consumer
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with("_test.go"))
-        && (super::same_package(context, consumer, origin)
-            || (consumer.parent() == origin.parent()
-                && context.workspace().orphan_view_target(consumer).is_none()))
-    {
-        return None;
-    }
-    Some(HoverLink {
-        symbol,
-        path: link_import_path(workspace, origin)?,
-        anchor: name.to_owned(),
-    })
+    hover_link(context, origin, &[name], symbol, name.to_owned(), true)
 }
 
 /// A `_test.go` file whose name carries the host GOOS/GOARCH suffix: gopls

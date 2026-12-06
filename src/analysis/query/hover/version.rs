@@ -13,21 +13,36 @@ use std::path::Path;
 const MAX_FILE_BYTES: u64 = 3 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
 
+fn lookup_added(
+    context: &Context<'_>,
+    file: &Path,
+    kind: PatternKind,
+    receiver: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    let import_path = context.workspace().import_path(file)?;
+    let releases = api_releases(context, file)?;
+    let pattern = Pattern {
+        path: &import_path,
+        kind,
+        receiver,
+        name,
+    };
+    scan(&releases, &pattern)?.and_then(|minor| (minor > 0).then(|| format!("go1.{minor}")))
+}
+
 /// The `go1.x` release that introduced a standard-library symbol.
 pub(super) fn added(context: &Context<'_>, file: &Path, symbol: &Symbol) -> Option<String> {
     if !crate::syntax::is_exported_name(&symbol.name) {
         return None;
     }
-    let workspace = context.workspace();
-    let import_path = workspace.import_path(file)?;
-    let releases = api_releases(context, file)?;
-    let pattern = Pattern {
-        path: &import_path,
-        kind: PatternKind::of(symbol.kind),
-        receiver: symbol.receiver.as_deref(),
-        name: &symbol.name,
-    };
-    scan(&releases, &pattern)?.and_then(|minor| (minor > 0).then(|| format!("go1.{minor}")))
+    lookup_added(
+        context,
+        file,
+        PatternKind::of(symbol.kind),
+        symbol.receiver.as_deref(),
+        &symbol.name,
+    )
 }
 
 /// Release that introduced an exported struct field of an std type.
@@ -40,16 +55,7 @@ pub(super) fn added_field(
     if !crate::syntax::is_exported_name(owner) || !crate::syntax::is_exported_name(name) {
         return None;
     }
-    let workspace = context.workspace();
-    let import_path = workspace.import_path(file)?;
-    let releases = api_releases(context, file)?;
-    let pattern = Pattern {
-        path: &import_path,
-        kind: PatternKind::Field,
-        receiver: Some(owner),
-        name,
-    };
-    scan(&releases, &pattern)?.and_then(|minor| (minor > 0).then(|| format!("go1.{minor}")))
+    lookup_added(context, file, PatternKind::Field, Some(owner), name)
 }
 
 /// Release that introduced a method of an std type (declared or interface).
@@ -62,16 +68,7 @@ pub(super) fn added_method(
     if !crate::syntax::is_exported_name(owner) || !crate::syntax::is_exported_name(name) {
         return None;
     }
-    let workspace = context.workspace();
-    let import_path = workspace.import_path(file)?;
-    let releases = api_releases(context, file)?;
-    let pattern = Pattern {
-        path: &import_path,
-        kind: PatternKind::Method,
-        receiver: Some(owner),
-        name,
-    };
-    scan(&releases, &pattern)?.and_then(|minor| (minor > 0).then(|| format!("go1.{minor}")))
+    lookup_added(context, file, PatternKind::Method, Some(owner), name)
 }
 
 /// Sorted `(minor, path)` api files for a standard-library declaration file.
@@ -211,19 +208,9 @@ fn declares(declaration: &str, pattern: &Pattern<'_>) -> bool {
             }
             interface_method(declaration, pattern)
         }
-        PatternKind::Field => declaration.strip_prefix("type ").is_some_and(|rest| {
-            let Some((owner, rest)) = rest.split_once(' ') else {
-                return false;
-            };
-            let Some(receiver) = pattern.receiver else {
-                return false;
-            };
-            owner == receiver
-                && rest
-                    .trim_start()
-                    .strip_prefix("struct, ")
-                    .is_some_and(|fields| symbol_name(fields, ' ', pattern.name))
-        }),
+        PatternKind::Field => type_owner_rest(declaration, pattern)
+            .and_then(|rest| rest.strip_prefix("struct, "))
+            .is_some_and(|fields| symbol_name(fields, ' ', pattern.name)),
         PatternKind::Constant => declaration.strip_prefix("const ").is_some_and(|rest| {
             symbol_name(rest, ' ', pattern.name) || symbol_name(rest, '=', pattern.name)
         }),
@@ -236,30 +223,27 @@ fn declares(declaration: &str, pattern: &Pattern<'_>) -> bool {
     }
 }
 
+fn type_owner_rest<'a>(declaration: &'a str, pattern: &Pattern<'_>) -> Option<&'a str> {
+    let (owner, rest) = declaration.strip_prefix("type ")?.split_once(' ')?;
+    (Some(owner) == pattern.receiver).then(|| rest.trim_start())
+}
+
 /// Interface methods may be individual API records or a type method-name list.
 fn interface_method(declaration: &str, pattern: &Pattern<'_>) -> bool {
-    let Some(rest) = declaration.strip_prefix("type ") else {
+    let Some(rest) = type_owner_rest(declaration, pattern) else {
         return false;
     };
-    let Some((owner, rest)) = rest.split_once(' ') else {
-        return false;
-    };
-    let Some(receiver) = pattern.receiver else {
-        return false;
-    };
-    if owner != receiver || !rest.trim_start().starts_with("interface") {
+    if !rest.starts_with("interface") {
         return false;
     }
-    if let Some(method) = rest.trim_start().strip_prefix("interface, ") {
+    if let Some(method) = rest.strip_prefix("interface, ") {
         return symbol_name(method, '(', pattern.name);
     }
-    let Some(open) = declaration.find('{') else {
-        return false;
-    };
-    let Some(close) = declaration.rfind('}') else {
-        return false;
-    };
-    let Some(inner) = declaration.get(open + 1..close) else {
+    let Some(inner) = declaration
+        .find('{')
+        .zip(declaration.rfind('}'))
+        .and_then(|(open, close)| declaration.get(open + 1..close))
+    else {
         return false;
     };
     inner

@@ -132,22 +132,7 @@ impl<'a> MountIndex<'a> {
                 if *module == "std" || self.roots.iter().any(|candidate| candidate == *root) {
                     return None;
                 }
-                let suffix = import[prefix.len()..].trim_start_matches('/');
-                if suffix
-                    .split('/')
-                    .any(|part| part == ".." || part == "." || part.contains(['\\', ':']))
-                {
-                    return None;
-                }
-                let directory = root.join(suffix);
-                if directory
-                    .ancestors()
-                    .take_while(|path| *path != *root)
-                    .any(|path| path.join("go.mod").is_file())
-                {
-                    return None;
-                }
-                return Some(directory);
+                return dependency_subdir(root, import[prefix.len()..].trim_start_matches('/'));
             }
             end = import[..end].rfind('/')?;
         }
@@ -162,44 +147,59 @@ impl<'a> MountIndex<'a> {
     }
 }
 
-/// Whether a retained stub is owned by a mount package directory (never a root
-/// file): pruning must not remove explicitly scanned roots.
-fn mount_file(workspace: &Workspace, file: &Path) -> bool {
-    !workspace.nested_files.contains(file)
-        && !workspace.roots.iter().any(|root| file.starts_with(root))
+fn dependency_subdir(root: &Path, suffix: &str) -> Option<PathBuf> {
+    if suffix
+        .split('/')
+        .any(|part| part == ".." || part == "." || part.contains(['\\', ':']))
+    {
+        return None;
+    }
+    let directory = root.join(suffix);
+    if directory
+        .ancestors()
+        .take_while(|path| *path != root)
+        .any(|path| path.join("go.mod").is_file())
+    {
+        return None;
+    }
+    Some(directory)
 }
 
 impl Workspace {
-    fn dependency_directory(&self, import: &str) -> Option<PathBuf> {
-        let (root, module) = self
-            .modules
-            .iter()
-            .filter(|(_, module)| {
-                import == module.as_str()
-                    || import
-                        .strip_prefix(module.as_str())
-                        .is_some_and(|suffix| suffix.starts_with('/'))
+    pub(super) fn prune_unreached_packages(
+        &mut self,
+        previous: &HashSet<PathBuf>,
+        reachable: &HashSet<PathBuf>,
+    ) -> (usize, usize) {
+        let stale: Vec<PathBuf> = self
+            .files
+            .keys()
+            .filter(|file| {
+                file.parent()
+                    .is_some_and(|parent| previous.contains(parent) && !reachable.contains(parent))
+                    && !self.nested_files.contains(*file)
+                    && !self.roots.iter().any(|root| file.starts_with(root))
             })
-            .max_by_key(|(_, module)| module.len())?;
-        if self.roots.contains(root) || module == "std" {
-            return None;
+            .cloned()
+            .collect();
+        let pruned = stale.len();
+        for file in stale {
+            self.files.remove(&file);
         }
-        let suffix = import.strip_prefix(module)?.trim_start_matches('/');
-        if suffix
-            .split('/')
-            .any(|part| part == ".." || part == "." || part.contains(['\\', ':']))
-        {
-            return None;
-        }
-        let directory = root.join(suffix);
-        if directory
-            .ancestors()
-            .take_while(|path| *path != root)
-            .any(|path| path.join("go.mod").is_file())
-        {
-            return None;
-        }
-        Some(directory)
+        let retained = self
+            .files
+            .keys()
+            .filter(|file| {
+                file.parent()
+                    .is_some_and(|parent| previous.contains(parent) && reachable.contains(parent))
+            })
+            .count();
+        (retained, pruned)
+    }
+
+    fn dependency_directory(&self, import: &str) -> Option<PathBuf> {
+        let (root, module) = self.dependency_module_for(import)?;
+        dependency_subdir(root, import.strip_prefix(module)?.trim_start_matches('/'))
     }
 
     pub(super) fn load_dependencies(&mut self) {
@@ -353,28 +353,7 @@ impl Workspace {
             );
         }
         drop(mount);
-        let stale: Vec<PathBuf> = self
-            .files
-            .keys()
-            .filter(|file| {
-                file.parent()
-                    .is_some_and(|parent| previous.contains(parent) && !reachable.contains(parent))
-                    && mount_file(self, file)
-            })
-            .cloned()
-            .collect();
-        let pruned = stale.len();
-        for file in stale {
-            self.files.remove(&file);
-        }
-        let retained = self
-            .files
-            .keys()
-            .filter(|file| {
-                file.parent()
-                    .is_some_and(|parent| previous.contains(parent) && reachable.contains(parent))
-            })
-            .count();
+        let (retained, pruned) = self.prune_unreached_packages(&previous, &reachable);
         let prune_ms = prune_started.elapsed();
         if self.trace.modules {
             eprintln!(

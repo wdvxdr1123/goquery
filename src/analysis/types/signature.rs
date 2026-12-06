@@ -1,10 +1,10 @@
 //! Function signatures use bounded shared type-ID lists, without names or bodies.
 use super::constraints;
-use super::lower::{ConstExprEval, default_const_eval};
+use super::lower::{ConstExprEval, TypeLowerCtx, default_const_eval};
 use super::{
     CheckOutcome, MAX_BYTES, MAX_DEPTH, MAX_NODES, Operand, Ty, TypeArena, TypeId, UnknownReason,
 };
-use crate::syntax::{Parameter, SigNodeId, Signature, TypeSyntax};
+use crate::syntax::{Parameter, SigNodeId, Signature};
 use std::path::Path;
 
 impl<'a> TypeArena<'a> {
@@ -112,99 +112,63 @@ impl<'a> TypeArena<'a> {
 
     /// Lower a function type or interface method signature directly from an
     /// already-parsed [`TypeSyntax`] [`SigNodeId`] in a single pass.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_sig_node_checked(
         &mut self,
-        origin: &Path,
-        source: &str,
-        parsed: &TypeSyntax,
+        ctx: &mut TypeLowerCtx<'_, '_, 'a>,
         sig_id: SigNodeId,
-        file_offset: Option<usize>,
-        environment: &[(&str, TypeId)],
-        const_eval: ConstExprEval<'_, 'a>,
         depth: usize,
     ) -> CheckOutcome<TypeId> {
-        if depth >= MAX_DEPTH || source.len() > MAX_BYTES {
+        if depth >= MAX_DEPTH || ctx.source.len() > MAX_BYTES {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         }
-        let Some(sig) = parsed.sig_node(sig_id) else {
+        let Some(sig) = ctx.parsed.sig_node(sig_id) else {
             return CheckOutcome::Unknown(UnknownReason::SyntaxError);
         };
-        let param_nodes = parsed.sig_params(sig.params.clone());
-        let result_nodes = parsed.sig_params(sig.results.clone());
+        let param_nodes = ctx.parsed.sig_params(sig.params.clone());
+        let result_nodes = ctx.parsed.sig_params(sig.results.clone());
         if param_nodes.len() > MAX_NODES || result_nodes.len() > MAX_NODES {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         }
         let mut parameters = Vec::with_capacity(param_nodes.len());
-        for param in param_nodes {
-            let mut ty = match self.lower_type_tree_node(
-                origin,
-                source,
-                parsed,
-                param.ty,
-                file_offset,
-                environment,
-                const_eval,
-                depth + 1,
-            ) {
-                CheckOutcome::Ok(ty) => ty,
-                CheckOutcome::Invalid(()) => {
-                    return CheckOutcome::Unknown(UnknownReason::Unsupported);
-                }
-                CheckOutcome::Unknown(reason) => return CheckOutcome::Unknown(reason),
-            };
-            if param.variadic {
-                let Some(slice) = self.push(Ty::Slice(ty)) else {
-                    return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
-                };
-                ty = slice;
-            }
-            parameters.push(ty);
-        }
         let mut results = Vec::with_capacity(result_nodes.len());
-        for res in result_nodes {
-            let ty = match self.lower_type_tree_node(
-                origin,
-                source,
-                parsed,
-                res.ty,
-                file_offset,
-                environment,
-                const_eval,
-                depth + 1,
-            ) {
-                CheckOutcome::Ok(ty) => ty,
-                CheckOutcome::Invalid(()) => {
-                    return CheckOutcome::Unknown(UnknownReason::Unsupported);
+        for (nodes, output, allow_variadic) in [
+            (param_nodes, &mut parameters, true),
+            (result_nodes, &mut results, false),
+        ] {
+            for item in nodes {
+                let mut ty = match self.lower_type_tree_node(ctx, item.ty, depth + 1) {
+                    CheckOutcome::Ok(ty) => ty,
+                    CheckOutcome::Invalid(()) => {
+                        return CheckOutcome::Unknown(UnknownReason::Unsupported);
+                    }
+                    CheckOutcome::Unknown(reason) => return CheckOutcome::Unknown(reason),
+                };
+                if allow_variadic && item.variadic {
+                    let Some(slice) = self.push(Ty::Slice(ty)) else {
+                        return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
+                    };
+                    ty = slice;
                 }
-                CheckOutcome::Unknown(reason) => return CheckOutcome::Unknown(reason),
-            };
-            results.push(ty);
+                output.push(ty);
+            }
         }
         let Some(ty) = self.store_signature(parameters, results, sig.variadic) else {
             return CheckOutcome::Unknown(UnknownReason::BudgetExceeded);
         };
-        let mut sig_names = Signature::default();
-        sig_names.parameters.reserve(param_nodes.len());
-        for param in param_nodes {
-            sig_names.parameters.push(Parameter {
-                name: param
-                    .name
-                    .as_ref()
-                    .map(|r| r.start as usize..r.end as usize),
-                annotation: 0..0,
-                variadic: param.variadic,
-            });
-        }
-        sig_names.results.reserve(result_nodes.len());
-        for res in result_nodes {
-            sig_names.results.push(Parameter {
-                name: res.name.as_ref().map(|r| r.start as usize..r.end as usize),
-                annotation: 0..0,
-                variadic: false,
-            });
-        }
-        self.attach_signature_names(ty, source, &sig_names);
+        let to_param = |p: &crate::syntax::ParamNode, variadic: bool| Parameter {
+            name: p.name.as_ref().map(|r| r.start as usize..r.end as usize),
+            annotation: 0..0,
+            variadic,
+        };
+        let sig_names = Signature {
+            parameters: param_nodes
+                .iter()
+                .map(|p| to_param(p, p.variadic))
+                .collect(),
+            results: result_nodes.iter().map(|r| to_param(r, false)).collect(),
+            ..Signature::default()
+        };
+        self.attach_signature_names(ty, ctx.source, &sig_names);
         CheckOutcome::Ok(ty)
     }
 

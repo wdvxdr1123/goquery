@@ -18,7 +18,7 @@ pub(crate) use content::{HoverContent, HoverLink};
 
 use super::navigation::Target;
 use super::{Context, SourceRange};
-use crate::analysis::sema::RecordMask;
+use crate::analysis::sema::{RecordMask, identifier_at};
 use crate::syntax::{Lexer, TokenKind};
 use std::ops::Range;
 use std::path::Path;
@@ -327,24 +327,6 @@ fn promoted_method(
         outer_file: outer.file.to_path_buf(),
         outer_start: outer.symbol.start,
     })
-}
-
-fn identifier_at(source: &str, offset: usize) -> Option<Range<usize>> {
-    let mut previous = None;
-    for token in Lexer::new(source) {
-        if token.span.start > offset {
-            break;
-        }
-        if token.kind != TokenKind::Ident {
-            previous = None;
-            continue;
-        }
-        if offset <= token.span.end {
-            return Some(token.span);
-        }
-        previous = Some(token.span);
-    }
-    previous.filter(|span| span.end == offset)
 }
 
 fn is_package_clause_name(source: &str, offset: usize) -> bool {

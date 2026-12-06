@@ -427,20 +427,18 @@ impl<'a> Semantics<'a> {
             body_tree,
             None,
             mask,
+            true,
         ))
     }
 
-    pub(super) fn build_function_region_with_mask(
+    fn store_cached_region(
         &mut self,
         file: &'a Path,
-        source: &str,
-        sym: &'a IndexedSymbol,
         cursor_offset: Option<usize>,
         mask: RecordMask,
+        region: Option<RegionInfo<'a>>,
     ) -> bool {
-        let Some((region, _, _)) =
-            self.compute_function_region_parts(file, source, sym, cursor_offset, mask)
-        else {
+        let Some(region) = region else {
             return false;
         };
         let span = region.span;
@@ -452,6 +450,20 @@ impl<'a> Semantics<'a> {
             region,
         });
         true
+    }
+
+    pub(super) fn build_function_region_with_mask(
+        &mut self,
+        file: &'a Path,
+        source: &str,
+        sym: &'a IndexedSymbol,
+        cursor_offset: Option<usize>,
+        mask: RecordMask,
+    ) -> bool {
+        let region = self
+            .compute_function_region_parts(file, source, sym, cursor_offset, mask)
+            .map(|(region, _, _)| region);
+        self.store_cached_region(file, cursor_offset, mask, region)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -467,6 +479,7 @@ impl<'a> Semantics<'a> {
         body_tree: &syntax::BlockTree,
         cursor_offset: Option<usize>,
         mask: RecordMask,
+        check_body: bool,
     ) -> RegionInfo<'a> {
         let owner = DeclId { file, symbol: sym };
         let span = [decl.start as u32, decl.end as u32];
@@ -494,12 +507,11 @@ impl<'a> Semantics<'a> {
             );
             checker.set_type_param_owner(owner);
             checker.populate_signature(header_slice, decl.start, sig);
-            checker.check_body();
+            if check_body {
+                checker.check_body();
+            }
         }
-        if mask.contains(RecordMask::DIAGNOSTICS) {
-            region.finish_local_diagnostics(source);
-        }
-        region.finalize();
+        finish_region(&mut region, mask, source);
         region
     }
 
@@ -537,6 +549,7 @@ impl<'a> Semantics<'a> {
                 &body_tree,
                 cursor_offset,
                 mask,
+                true,
             );
             Some((
                 region,
@@ -544,38 +557,20 @@ impl<'a> Semantics<'a> {
                 Some((decl.start, sig)),
             ))
         } else {
-            let owner = DeclId { file, symbol: sym };
-            let span = [decl.start as u32, decl.end as u32];
             let empty_tree = syntax::parse_block("{}");
-            let scopes = ScopeTree::from_function(
+            let region = self.check_function_body_region(
+                file,
                 source,
-                decl.start,
-                Some(&sig),
+                sym,
+                header_slice,
+                &decl,
+                &sig,
                 decl.end,
                 &empty_tree,
                 None,
+                mask,
+                false,
             );
-            let mut region = RegionInfo::with_mask(Some(owner), span, scopes, mask);
-            region.push_def([sym.start as u32, sym.end as u32], decl_object(owner));
-            {
-                let mut checker = RegionChecker::new(
-                    &mut self.arena,
-                    &mut self.decls,
-                    file,
-                    source,
-                    decl.end,
-                    &empty_tree,
-                    &mut region,
-                    None,
-                    None,
-                );
-                checker.set_type_param_owner(owner);
-                checker.populate_signature(header_slice, decl.start, &sig);
-            }
-            if mask.contains(RecordMask::DIAGNOSTICS) {
-                region.finish_local_diagnostics(source);
-            }
-            region.finalize();
             Some((region, None, Some((decl.start, sig))))
         }
     }
@@ -589,20 +584,9 @@ impl<'a> Semantics<'a> {
         cursor_offset: Option<usize>,
         mask: RecordMask,
     ) -> bool {
-        let Some(region) =
-            self.compute_constant_group_region(file, source, stub, group, cursor_offset, mask)
-        else {
-            return false;
-        };
-        let span = region.span;
-        self.cached = Some(CachedRegion {
-            file,
-            span,
-            coverage: RegionCoverage::from_cursor(cursor_offset),
-            mask,
-            region,
-        });
-        true
+        let region =
+            self.compute_constant_group_region(file, source, stub, group, cursor_offset, mask);
+        self.store_cached_region(file, cursor_offset, mask, region)
     }
 
     fn compute_constant_group_region(
@@ -644,10 +628,7 @@ impl<'a> Semantics<'a> {
             );
             checker.check_body();
         }
-        if mask.contains(RecordMask::DIAGNOSTICS) {
-            region.finish_local_diagnostics(source);
-        }
-        region.finalize();
+        finish_region(&mut region, mask, source);
         Some(region)
     }
 
@@ -660,20 +641,8 @@ impl<'a> Semantics<'a> {
         cursor_offset: Option<usize>,
         mask: RecordMask,
     ) -> bool {
-        let Some(region) =
-            self.compute_value_spec_region(file, source, stub, sym, cursor_offset, mask)
-        else {
-            return false;
-        };
-        let span = region.span;
-        self.cached = Some(CachedRegion {
-            file,
-            span,
-            coverage: RegionCoverage::from_cursor(cursor_offset),
-            mask,
-            region,
-        });
-        true
+        let region = self.compute_value_spec_region(file, source, stub, sym, cursor_offset, mask);
+        self.store_cached_region(file, cursor_offset, mask, region)
     }
 
     fn compute_value_spec_region(
@@ -738,10 +707,7 @@ impl<'a> Semantics<'a> {
                 }
             }
         }
-        if mask.contains(RecordMask::DIAGNOSTICS) {
-            region.finish_local_diagnostics(source);
-        }
-        region.finalize();
+        finish_region(&mut region, mask, source);
         Some(region)
     }
 
@@ -753,19 +719,8 @@ impl<'a> Semantics<'a> {
         cursor_offset: Option<usize>,
         mask: RecordMask,
     ) -> bool {
-        let Some(region) = self.compute_type_decl_region(file, source, sym, cursor_offset, mask)
-        else {
-            return false;
-        };
-        let span = region.span;
-        self.cached = Some(CachedRegion {
-            file,
-            span,
-            coverage: RegionCoverage::from_cursor(cursor_offset),
-            mask,
-            region,
-        });
-        true
+        let region = self.compute_type_decl_region(file, source, sym, cursor_offset, mask);
+        self.store_cached_region(file, cursor_offset, mask, region)
     }
 
     fn compute_type_decl_region(
@@ -803,12 +758,16 @@ impl<'a> Semantics<'a> {
             );
             checker.check_top_level_type_spec(sym);
         }
-        if mask.contains(RecordMask::DIAGNOSTICS) {
-            region.finish_local_diagnostics(source);
-        }
-        region.finalize();
+        finish_region(&mut region, mask, source);
         Some(region)
     }
+}
+
+fn finish_region(region: &mut RegionInfo<'_>, mask: RecordMask, source: &str) {
+    if mask.contains(RecordMask::DIAGNOSTICS) {
+        region.finish_local_diagnostics(source);
+    }
+    region.finalize();
 }
 
 #[cfg(test)]
@@ -816,55 +775,7 @@ mod tests {
     use super::*;
     use crate::analysis::engine::check::diagnostics::Code;
     use crate::analysis::engine::obj::ObjectRef;
-    use crate::workspace::{self, Workspace};
-    use serde_json::json;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempMod {
-        root: PathBuf,
-    }
-
-    impl TempMod {
-        fn new(name: &str, files: &[(&str, &str)]) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "goquery_phase1_{name}_{}_{nanos}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            for (rel, content) in files {
-                let path = root.join(rel);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).unwrap();
-                }
-                std::fs::write(&path, content).unwrap();
-            }
-            Self { root }
-        }
-
-        fn workspace(&self) -> Workspace {
-            let mut ws = Workspace::default();
-            ws.initialize(&json!({
-                "rootUri": workspace::uri(&self.root),
-                "initializationOptions": {
-                    "goroot": "",
-                    "fileWatch": false,
-                }
-            }))
-            .unwrap();
-            ws
-        }
-    }
-
-    impl Drop for TempMod {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::workspace::TempMod;
 
     #[test]
     fn record_mask_skips_tables_and_upgrades_cache() {

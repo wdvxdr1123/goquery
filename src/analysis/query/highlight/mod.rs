@@ -12,7 +12,7 @@ use super::navigation;
 use super::{Context, SourceRange};
 use crate::analysis::sema::{
     MemberDeclId, MethodOrigin, RecordMask, RegionView, SemanticObject, SemanticSession,
-    SymbolOrigin, VarKind, WriteKind,
+    SymbolOrigin, VarKind, WriteKind, identifier_at,
 };
 use crate::index::IndexedFile;
 use crate::syntax::{BlockTree, ExprId, ExprKind, Lexer, Parameter, StmtId, StmtKind, TokenKind};
@@ -144,11 +144,10 @@ impl<'a> Context<'a> {
 
         for symbol in &stub.symbols {
             if (symbol.is_var() || symbol.is_const())
-                && let Ok(index) = candidates.binary_search_by_key(&symbol.start, |c| c.span.start)
-                && candidates[index].span.end == symbol.end
+                && let Some(candidate) = candidate_at(&mut candidates, symbol.start..symbol.end)
             {
-                candidates[index].in_declarations = true;
-                candidates[index].in_writes = true;
+                candidate.in_declarations = true;
+                candidate.in_writes = true;
             }
         }
 
@@ -347,17 +346,31 @@ fn lexical_scan(source: &str, spelling: &str) -> LexicalScan {
     }
 }
 
-fn identifier_at(source: &str, offset: usize) -> Option<Range<usize>> {
-    let mut found = None;
-    for token in Lexer::new(source) {
-        if token.span.start > offset {
-            break;
-        }
-        if token.kind == TokenKind::Ident && offset <= token.span.end {
-            found = Some(token.span);
+fn candidate_at<'a, 'b>(
+    slice: &'b mut [Candidate<'a>],
+    span: Range<usize>,
+) -> Option<&'b mut Candidate<'a>> {
+    let idx = slice
+        .binary_search_by_key(&span.start, |c| c.span.start)
+        .ok()?;
+    (slice[idx].span == span).then(|| &mut slice[idx])
+}
+
+fn mark_sig_names<'a>(
+    slice: &mut [Candidate<'_>],
+    params: impl Iterator<Item = &'a Parameter>,
+    base: usize,
+) {
+    if slice.is_empty() {
+        return;
+    }
+    for param in params {
+        if let Some(name) = &param.name
+            && let Some(candidate) = candidate_at(slice, base + name.start..base + name.end)
+        {
+            candidate.in_sig_name = true;
         }
     }
-    found
 }
 
 #[derive(Clone, Copy)]
@@ -675,14 +688,7 @@ fn finish_rows(
             kind,
         })
         .collect();
-    result.sort_by_key(|row| {
-        (
-            row.range.start.line,
-            row.range.start.utf16_column,
-            row.range.end.line,
-            row.range.end.utf16_column,
-        )
-    });
+    result.sort_by_key(|row| row.range);
     result.truncate(MAX_HIGHLIGHTS);
     Some(result)
 }
@@ -745,23 +751,14 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
         let Some((sig_base, sig)) = view.syntax_signature() else {
             return;
         };
-        if !slice.is_empty() {
-            for param in sig
-                .receiver
+        mark_sig_names(
+            slice,
+            sig.receiver
                 .iter()
                 .chain(&sig.parameters)
-                .chain(&sig.results)
-            {
-                if let Some(name) = &param.name {
-                    let span = sig_base + name.start..sig_base + name.end;
-                    if let Ok(idx) = slice.binary_search_by_key(&span.start, |c| c.span.start)
-                        && slice[idx].span == span
-                    {
-                        slice[idx].in_sig_name = true;
-                    }
-                }
-            }
-        }
+                .chain(&sig.results),
+            sig_base,
+        );
         let Some((body_base, tree)) = view.syntax_body() else {
             return;
         };
@@ -861,19 +858,11 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
             let mut results = Vec::new();
             let parsed = closure.signature();
             if parsed.diagnostics.is_empty() {
-                if !sub_slice.is_empty() {
-                    for param in parsed.parameters.iter().chain(&parsed.results) {
-                        if let Some(name) = &param.name {
-                            let span = sig_r.start + name.start..sig_r.start + name.end;
-                            if let Ok(idx) =
-                                sub_slice.binary_search_by_key(&span.start, |c| c.span.start)
-                                && sub_slice[idx].span == span
-                            {
-                                sub_slice[idx].in_sig_name = true;
-                            }
-                        }
-                    }
-                }
+                mark_sig_names(
+                    sub_slice,
+                    parsed.parameters.iter().chain(&parsed.results),
+                    sig_r.start,
+                );
                 if collect_returns {
                     results = result_fields(&parsed.results, sig_r.start);
                 }
@@ -938,19 +927,11 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
         if let Some(header_text) = self.source.get(sig_range.clone()) {
             let parsed = crate::syntax::parse_literal_signature(header_text);
             if parsed.diagnostics.is_empty() {
-                if !slice.is_empty() {
-                    for param in parsed.parameters.iter().chain(&parsed.results) {
-                        if let Some(name) = &param.name {
-                            let span = sig_range.start + name.start..sig_range.start + name.end;
-                            if let Ok(idx) =
-                                slice.binary_search_by_key(&span.start, |c| c.span.start)
-                                && slice[idx].span == span
-                            {
-                                slice[idx].in_sig_name = true;
-                            }
-                        }
-                    }
-                }
+                mark_sig_names(
+                    slice,
+                    parsed.parameters.iter().chain(&parsed.results),
+                    sig_range.start,
+                );
                 if collect_returns {
                     results = result_fields(&parsed.results, sig_range.start);
                 }
@@ -1037,13 +1018,11 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
                         Some("var" | "const")
                     ) {
                         for name in names {
-                            let span = base + name.start..base + name.end;
-                            if let Ok(idx) =
-                                slice.binary_search_by_key(&span.start, |c| c.span.start)
-                                && slice[idx].span == span
+                            if let Some(candidate) =
+                                candidate_at(slice, base + name.start..base + name.end)
                             {
-                                slice[idx].in_writes = true;
-                                slice[idx].in_declarations = true;
+                                candidate.in_writes = true;
+                                candidate.in_declarations = true;
                             }
                         }
                     }
@@ -1111,14 +1090,12 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
                         for expr_id in left {
                             if let Some(expr) = tree.expressions.get(expr_id.0)
                                 && matches!(expr.kind, ExprKind::Name)
+                                && let Some(candidate) = candidate_at(
+                                    slice,
+                                    base + expr.span.start..base + expr.span.end,
+                                )
                             {
-                                let span = base + expr.span.start..base + expr.span.end;
-                                if let Ok(idx) =
-                                    slice.binary_search_by_key(&span.start, |c| c.span.start)
-                                    && slice[idx].span == span
-                                {
-                                    slice[idx].is_type_switch_guard = true;
-                                }
+                                candidate.is_type_switch_guard = true;
                             }
                         }
                     }
@@ -1147,25 +1124,22 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
         };
         match &expression.kind {
             ExprKind::Name => {
-                let span = base + expression.span.start..base + expression.span.end;
-                if let Ok(idx) = slice.binary_search_by_key(&span.start, |c| c.span.start)
-                    && slice[idx].span == span
-                {
-                    slice[idx].in_writes = true;
+                if let Some(c) = candidate_at(
+                    slice,
+                    base + expression.span.start..base + expression.span.end,
+                ) {
+                    c.in_writes = true;
                 }
             }
             ExprKind::Selector { field, .. } => {
-                let span = base + field.start..base + field.end;
-                if let Ok(idx) = slice.binary_search_by_key(&span.start, |c| c.span.start)
-                    && slice[idx].span == span
-                {
-                    slice[idx].in_writes = true;
+                if let Some(c) = candidate_at(slice, base + field.start..base + field.end) {
+                    c.in_writes = true;
                 }
             }
-            ExprKind::Unary { operator, operand } => {
-                if self.source.get(base + operator.start..base + operator.end) == Some("*") {
-                    self.mark_write(tree, base, *operand, slice);
-                }
+            ExprKind::Unary { operator, operand }
+                if self.source.get(base + operator.start..base + operator.end) == Some("*") =>
+            {
+                self.mark_write(tree, base, *operand, slice);
             }
             ExprKind::Parenthesized { expression } => {
                 self.mark_write(tree, base, *expression, slice);
@@ -1181,16 +1155,11 @@ impl<'s, 'f> BodyCollector<'s, 'f> {
         id: ExprId,
         slice: &mut [Candidate<'_>],
     ) {
-        let Some(expression) = tree.expressions.get(id.0) else {
-            return;
-        };
-        if matches!(expression.kind, ExprKind::Name) {
-            let span = base + expression.span.start..base + expression.span.end;
-            if let Ok(idx) = slice.binary_search_by_key(&span.start, |c| c.span.start)
-                && slice[idx].span == span
-            {
-                slice[idx].in_declarations = true;
-            }
+        if let Some(expr) = tree.expressions.get(id.0)
+            && matches!(expr.kind, ExprKind::Name)
+            && let Some(c) = candidate_at(slice, base + expr.span.start..base + expr.span.end)
+        {
+            c.in_declarations = true;
         }
     }
 }
@@ -1470,7 +1439,10 @@ fn source_offset_in_content(content: &str, logical: usize) -> Option<usize> {
             source_index += 1 + consumed;
             logical_index += produced;
         } else {
-            let length = utf8_length(byte);
+            let length = content[source_index..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
             source_index += length;
             logical_index += length;
         }
@@ -1486,35 +1458,19 @@ fn escape_length(bytes: &[u8]) -> Option<(usize, usize)> {
         b'x' => Some((3, 1)),
         b'u' | b'U' => {
             let width = if first == b'u' { 4 } else { 8 };
-            let digits = bytes.get(1..1 + width)?;
-            let value = std::str::from_utf8(digits).ok()?;
-            let value = u32::from_str_radix(value, 16).ok()?;
-            char::from_u32(value).map(|character| (1 + width, character.len_utf8()))
+            let value = std::str::from_utf8(bytes.get(1..1 + width)?).ok()?;
+            char::from_u32(u32::from_str_radix(value, 16).ok()?)
+                .map(|character| (1 + width, character.len_utf8()))
         }
         b'0'..=b'7' => {
-            let mut length = 1;
-            while length < 3
-                && bytes
-                    .get(length)
-                    .is_some_and(|byte| (b'0'..=b'7').contains(byte))
-            {
-                length += 1;
-            }
+            let length = bytes
+                .iter()
+                .take(3)
+                .take_while(|byte| (b'0'..=b'7').contains(byte))
+                .count();
             Some((length, 1))
         }
         _ => None,
-    }
-}
-
-fn utf8_length(byte: u8) -> usize {
-    if byte < 0x80 {
-        1
-    } else if byte < 0xE0 {
-        2
-    } else if byte < 0xF0 {
-        3
-    } else {
-        4
     }
 }
 
@@ -1554,37 +1510,44 @@ fn parse_operation(
     format: &[u8],
     start: usize,
     first_arg: usize,
-    argument: usize,
+    mut argument: usize,
 ) -> Option<(FormatOp, usize)> {
     let mut position = start + 1;
-    while position < format.len() && matches!(format[position], b'#' | b'0' | b'+' | b'-' | b' ') {
+    while matches!(format.get(position), Some(b'#' | b'0' | b'+' | b'-' | b' ')) {
         position += 1;
     }
-    let mut argument = argument;
     let mut pending = false;
     let mut index_position = 0usize;
-    if position < format.len() && format[position] == b'[' {
-        index_position = position;
-        (position, argument, _) = parse_index(format, position, first_arg)?;
-        pending = true;
-    }
-    let (width, position_after_width) =
-        parse_size(format, position, argument, false, pending, index_position);
-    position = position_after_width;
+    let take_index =
+        |pos: &mut usize, arg: &mut usize, pending: &mut bool, idx_pos: &mut usize| -> Option<()> {
+            if format.get(*pos) == Some(&b'[') {
+                *idx_pos = *pos;
+                (*pos, *arg) = parse_index(format, *pos, first_arg)?;
+                *pending = true;
+            }
+            Some(())
+        };
+    take_index(
+        &mut position,
+        &mut argument,
+        &mut pending,
+        &mut index_position,
+    )?;
+    let (width, after) = parse_size(format, position, argument, false, pending, index_position);
+    position = after;
     if width.is_some() {
         argument += 1;
         pending = false;
     }
     let mut precision = None;
-    if position < format.len() && format[position] == b'.' {
+    if format.get(position) == Some(&b'.') {
         position += 1;
-        if position < format.len() && format[position] == b'[' {
-            let (after, indexed_argument, _) = parse_index(format, position, first_arg)?;
-            index_position = position;
-            pending = true;
-            argument = indexed_argument;
-            position = after;
-        }
+        take_index(
+            &mut position,
+            &mut argument,
+            &mut pending,
+            &mut index_position,
+        )?;
         let (size, after) = parse_size(format, position, argument, true, pending, index_position);
         position = after;
         if size.is_some() {
@@ -1593,17 +1556,15 @@ fn parse_operation(
         }
         precision = size;
     }
-    if !pending && position < format.len() && format[position] == b'[' {
-        let (after, indexed_argument, _) = parse_index(format, position, first_arg)?;
-        index_position = position;
-        argument = indexed_argument;
-        position = after;
-        pending = true;
+    if !pending {
+        take_index(
+            &mut position,
+            &mut argument,
+            &mut pending,
+            &mut index_position,
+        )?;
     }
-    if position >= format.len() {
-        return None;
-    }
-    let verb = format[position];
+    let verb = *format.get(position)?;
     if !verb.is_ascii() {
         return None;
     }
@@ -1612,40 +1573,41 @@ fn parse_operation(
     } else {
         position..position + 1
     };
-    let operation = FormatOp {
-        range: start..position + 1,
-        verb_range,
-        verb,
-        verb_arg: argument,
-        width,
-        precision,
-    };
-    Some((operation, argument))
+    Some((
+        FormatOp {
+            range: start..position + 1,
+            verb_range,
+            verb,
+            verb_arg: argument,
+            width,
+            precision,
+        },
+        argument,
+    ))
 }
 
 /// Parses an `[n]` argument index; returns the next position and the absolute
 /// zero-based call argument index.
-fn parse_index(format: &[u8], position: usize, first_arg: usize) -> Option<(usize, usize, bool)> {
-    let mut cursor = position + 1;
-    let start = cursor;
-    while cursor < format.len() && format[cursor].is_ascii_digit() {
+fn parse_index(format: &[u8], position: usize, first_arg: usize) -> Option<(usize, usize)> {
+    let start = position + 1;
+    let mut cursor = start;
+    while format.get(cursor).is_some_and(u8::is_ascii_digit) {
         cursor += 1;
     }
-    if cursor == start {
+    if cursor == start || format.get(cursor) != Some(&b']') {
         return None;
     }
-    let digits = std::str::from_utf8(&format[start..cursor]).ok()?;
-    let index: i64 = digits.parse().ok()?;
+    let index: i64 = std::str::from_utf8(&format[start..cursor])
+        .ok()?
+        .parse()
+        .ok()?;
     if index <= 0 {
-        return None;
-    }
-    if format.get(cursor) != Some(&b']') {
         return None;
     }
     let argument = index
         .checked_sub(1)?
         .checked_add(i64::try_from(first_arg).ok()?)?;
-    Some((cursor + 1, usize::try_from(argument).ok()?, true))
+    Some((cursor + 1, usize::try_from(argument).ok()?))
 }
 
 /// Parses an optional width or precision size specifier.

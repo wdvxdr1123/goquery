@@ -294,55 +294,7 @@ fn next_line_start(source: &str, offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{self, Workspace};
-    use serde_json::json;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempMod {
-        root: PathBuf,
-    }
-
-    impl TempMod {
-        fn new(name: &str, files: &[(&str, &str)]) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "goquery_diag_singlepass_{name}_{}_{nanos}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            for (rel, content) in files {
-                let path = root.join(rel);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).unwrap();
-                }
-                std::fs::write(&path, content).unwrap();
-            }
-            Self { root }
-        }
-
-        fn workspace(&self) -> Workspace {
-            let mut ws = Workspace::default();
-            ws.initialize(&json!({
-                "rootUri": workspace::uri(&self.root),
-                "initializationOptions": {
-                    "goroot": "",
-                    "fileWatch": false,
-                }
-            }))
-            .unwrap();
-            ws
-        }
-    }
-
-    impl Drop for TempMod {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::workspace::TempMod;
 
     #[test]
     fn later_syntax_error_suppresses_all_earlier_compiler_diagnostics() {

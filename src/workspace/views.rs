@@ -7,60 +7,23 @@ use std::path::{Path, PathBuf};
 /// gopls' preferred ports for a file whose constraints do not match the folder
 /// environment. First matching port selects the orphaned file's view, so the
 /// order is significant.
+#[rustfmt::skip]
 const PREFERRED_PORTS: &[(&str, &str)] = &[
     // First class ports.
-    ("darwin", "amd64"),
-    ("darwin", "arm64"),
-    ("linux", "amd64"),
-    ("linux", "arm64"),
-    ("windows", "amd64"),
-    ("linux", "arm"),
-    ("linux", "386"),
-    ("windows", "386"),
+    ("darwin", "amd64"), ("darwin", "arm64"), ("linux", "amd64"), ("linux", "arm64"),
+    ("windows", "amd64"), ("linux", "arm"), ("linux", "386"), ("windows", "386"),
     // Secondary ports.
-    ("aix", "ppc64"),
-    ("dragonfly", "amd64"),
-    ("freebsd", "386"),
-    ("freebsd", "amd64"),
-    ("freebsd", "arm"),
-    ("freebsd", "arm64"),
-    ("illumos", "amd64"),
-    ("linux", "ppc64"),
-    ("linux", "ppc64le"),
-    ("linux", "mips"),
-    ("linux", "mipsle"),
-    ("linux", "mips64"),
-    ("linux", "mips64le"),
-    ("linux", "riscv64"),
-    ("linux", "s390x"),
-    ("android", "386"),
-    ("android", "amd64"),
-    ("android", "arm"),
-    ("android", "arm64"),
-    ("ios", "arm64"),
-    ("ios", "amd64"),
-    ("js", "wasm"),
-    ("netbsd", "386"),
-    ("netbsd", "amd64"),
-    ("netbsd", "arm"),
-    ("netbsd", "arm64"),
-    ("openbsd", "386"),
-    ("openbsd", "amd64"),
-    ("openbsd", "arm"),
-    ("openbsd", "arm64"),
-    ("openbsd", "mips64"),
-    ("plan9", "386"),
-    ("plan9", "amd64"),
-    ("plan9", "arm"),
-    ("solaris", "amd64"),
-    ("windows", "arm"),
-    ("windows", "arm64"),
-    ("freebsd", "riscv64"),
-    ("linux", "loong64"),
-    ("linux", "sparc64"),
-    ("openbsd", "ppc64"),
-    ("openbsd", "riscv64"),
-    ("wasip1", "wasm"),
+    ("aix", "ppc64"), ("dragonfly", "amd64"), ("freebsd", "386"), ("freebsd", "amd64"),
+    ("freebsd", "arm"), ("freebsd", "arm64"), ("illumos", "amd64"), ("linux", "ppc64"),
+    ("linux", "ppc64le"), ("linux", "mips"), ("linux", "mipsle"), ("linux", "mips64"),
+    ("linux", "mips64le"), ("linux", "riscv64"), ("linux", "s390x"), ("android", "386"),
+    ("android", "amd64"), ("android", "arm"), ("android", "arm64"), ("ios", "arm64"),
+    ("ios", "amd64"), ("js", "wasm"), ("netbsd", "386"), ("netbsd", "amd64"),
+    ("netbsd", "arm"), ("netbsd", "arm64"), ("openbsd", "386"), ("openbsd", "amd64"),
+    ("openbsd", "arm"), ("openbsd", "arm64"), ("openbsd", "mips64"), ("plan9", "386"),
+    ("plan9", "amd64"), ("plan9", "arm"), ("solaris", "amd64"), ("windows", "arm"),
+    ("windows", "arm64"), ("freebsd", "riscv64"), ("linux", "loong64"), ("linux", "sparc64"),
+    ("openbsd", "ppc64"), ("openbsd", "riscv64"), ("wasip1", "wasm"),
 ];
 
 const MAX_ORPHAN_IMPORT_FILES: usize = 16;
@@ -365,20 +328,7 @@ impl Workspace {
         if target.matches_file(name, source) != Ok(true) {
             return None;
         }
-        let mut stub = crate::index::index_source(source);
-        stub.build_targets = self.build_membership(file, source);
-        stub.stamp = crate::index::DiskStamp::of(file);
-        if self.cgo_disabled && stub.imports.iter().any(|import| import.path == "C") {
-            return None;
-        }
-        let mut rewritten = false;
-        for import in &mut stub.imports {
-            rewritten |= self.sdk_import_identity(file, &mut import.path);
-        }
-        if rewritten {
-            stub.rebuild_import_filter();
-        }
-        Some(stub)
+        self.build_file_stub(file, source, None)
     }
 }
 

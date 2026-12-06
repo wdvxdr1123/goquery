@@ -8,10 +8,12 @@ use super::references::{OccurrenceSearch, is_same_package};
 use super::{Context, ReferenceTarget, SourceLocation, SourceRange};
 use crate::analysis::resolve::MemberDescription;
 use crate::analysis::resolve::{self, NameProbe};
-use crate::analysis::sema::{MemberDeclId, RecordMask, RegionMode, SemanticObject, SymbolOrigin};
+use crate::analysis::sema::{
+    MemberDeclId, RecordMask, RegionMode, SemanticObject, SymbolOrigin, identifier_at,
+};
 use crate::fxhash::FxHashSet;
 use crate::index::{IndexedFile, IndexedSymbol as Symbol};
-use crate::syntax::{Lexer, MemberKind, TokenKind};
+use crate::syntax::{ImportSpec, Lexer, MemberKind, TokenKind, visit_import_spans};
 use crate::text::SourceMap;
 use crate::workspace::Workspace;
 use std::ops::Range;
@@ -25,6 +27,7 @@ pub(crate) struct PrepareItem {
 }
 
 /// Replacement text semantics for one edit row.
+#[derive(PartialEq, Eq)]
 pub(crate) enum RenameText {
     /// Replace with the requested new name.
     Name,
@@ -153,11 +156,11 @@ impl<'a> Context<'a> {
         if let Some(import) = self.import_object_at(&ident) {
             return Ok(self.prepare_import(&import));
         }
-        let Some(target) = self.prepare_target(&ident) else {
+        let Some(target) = self.rename_target(&ident).ok().flatten() else {
             return Ok(None);
         };
         let source = self.source();
-        if !prepare_renamable(self.workspace(), source, self.file(), &ident, &target) {
+        if check_renamable(self.workspace(), source, self.file(), &ident, &target).is_some() {
             return Ok(None);
         }
         let map = self.source_map();
@@ -258,12 +261,6 @@ impl<'a> Context<'a> {
 // ---------------------------------------------------------------------------
 
 impl<'a> Context<'a> {
-    /// Prepare reports `null` for every unresolvable position; only the
-    /// package-name declaration surfaces a user-facing error.
-    fn prepare_target(&mut self, ident: &Range<usize>) -> Option<Target> {
-        self.rename_target(ident).ok().flatten()
-    }
-
     fn rename_target(&mut self, ident: &Range<usize>) -> Result<Option<Target>, (i32, String)> {
         if let Some(import) = self.import_object_at(ident) {
             return Ok(Some(Target::Import { name: import.name }));
@@ -364,7 +361,6 @@ impl<'a> Context<'a> {
             return Ok(None);
         };
         let tokens: Vec<(TokenKind, Range<usize>)> = Lexer::new(&source[function.clone()])
-            .filter(|token| token.kind != TokenKind::Comment)
             .map(|token| {
                 (
                     token.kind,
@@ -412,42 +408,7 @@ impl<'a> Context<'a> {
 
     fn import_specs(&self, source: &str) -> Vec<ImportSpec> {
         let mut specs = Vec::new();
-        let mut tokens = Lexer::new(source)
-            .filter(|token| token.kind != TokenKind::Comment)
-            .peekable();
-        while let Some(token) = tokens.next() {
-            if token.kind != TokenKind::Import {
-                continue;
-            }
-            let grouped = tokens
-                .next()
-                .is_some_and(|next| next.kind == TokenKind::LParen);
-            if !grouped {
-                if let Some(spec) = parse_import_spec(&mut tokens) {
-                    specs.push(spec);
-                }
-                continue;
-            }
-            loop {
-                match tokens.peek().map(|token| token.kind) {
-                    Some(TokenKind::RParen) => {
-                        tokens.next();
-                        break;
-                    }
-                    Some(TokenKind::Semicolon) => {
-                        tokens.next();
-                    }
-                    Some(_) => {
-                        if let Some(spec) = parse_import_spec(&mut tokens) {
-                            specs.push(spec);
-                        } else {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
+        visit_import_spans(source, |spec| specs.push(spec));
         specs
     }
 
@@ -589,14 +550,14 @@ impl<'a> Context<'a> {
         if let Some(spec) = &import.spec {
             rows.push(RenameEdit {
                 file: file.to_path_buf(),
-                range: SourceRange::new(&map, spec.start..spec.path.start),
+                range: SourceRange::new(&map, spec.start()..spec.path.start),
                 text: RenameText::ImportPrefix { imported: declared },
             });
         }
         // Qualifier uses of this import in the current file, respecting lexical
         // and package-level shadowing.
         let old_name = &import.name;
-        let mut tokens = Lexer::new(source).filter(|token| token.kind != TokenKind::Comment);
+        let mut tokens = Lexer::new(source);
         let mut previous = None;
         let mut next = tokens.next();
         while let Some(token) = next {
@@ -623,11 +584,7 @@ impl<'a> Context<'a> {
                     .is_some_and(|view| view.is_local_defined_at(token.span.start as u32, old_name))
                 });
                 if !shadowed {
-                    rows.push(RenameEdit {
-                        file: file.to_path_buf(),
-                        range: SourceRange::new(&map, token.span.clone()),
-                        text: RenameText::Name,
-                    });
+                    push_name_edit(rows, file, SourceRange::new(&map, token.span.clone()));
                 }
             }
             previous = Some(token);
@@ -635,14 +592,6 @@ impl<'a> Context<'a> {
         }
         Ok(())
     }
-}
-
-#[derive(Clone)]
-struct ImportSpec {
-    /// Start of the spec: explicit alias if present, otherwise the path quote.
-    start: usize,
-    alias: Option<Range<usize>>,
-    path: Range<usize>,
 }
 
 #[derive(Clone)]
@@ -654,66 +603,9 @@ struct ImportAt {
     cursor: Option<Range<usize>>,
 }
 
-fn parse_import_spec(
-    tokens: &mut impl Iterator<Item = crate::syntax::Token>,
-) -> Option<ImportSpec> {
-    let token = tokens.next()?;
-    match token.kind {
-        TokenKind::Ident => {
-            let alias = token.span;
-            let path = tokens
-                .next()
-                .filter(|next| next.kind == TokenKind::String)?;
-            Some(ImportSpec {
-                start: alias.start,
-                alias: Some(alias),
-                path: path.span,
-            })
-        }
-        TokenKind::Period => {
-            let path = tokens
-                .next()
-                .filter(|next| next.kind == TokenKind::String)?;
-            Some(ImportSpec {
-                start: token.span.start,
-                alias: Some(token.span),
-                path: path.span,
-            })
-        }
-        TokenKind::String => Some(ImportSpec {
-            start: token.span.start,
-            alias: None,
-            path: token.span,
-        }),
-        _ => None,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rename checks
 // ---------------------------------------------------------------------------
-
-fn prepare_renamable(
-    workspace: &Workspace,
-    source: &str,
-    file: &Path,
-    cursor: &Range<usize>,
-    target: &Target,
-) -> bool {
-    match target {
-        Target::Global { symbol, .. } => symbol.name != "_",
-        Target::Member(member) => {
-            if member.name == "_" {
-                return false;
-            }
-            !member.embedded || at_member_declaration(workspace, source, file, cursor, member)
-        }
-        Target::Local { selection, .. } => &source[selection.clone()] != "_",
-        Target::Import { name, .. } => name != "_",
-        Target::Label { .. } => true,
-        Target::AnonymousField { name, .. } => name != "_",
-    }
-}
 
 fn check_renamable(
     workspace: &Workspace,
@@ -722,25 +614,19 @@ fn check_renamable(
     cursor: &Range<usize>,
     target: &Target,
 ) -> Option<String> {
-    match target {
-        Target::Local { selection, .. } if &source[selection.clone()] == "_" => {
-            Some("can't rename \"_\"".into())
-        }
-        Target::Global { symbol, .. } if symbol.name == "_" => Some("can't rename \"_\"".into()),
-        Target::Member(member) => {
-            if member.name == "_" {
-                return Some("can't rename \"_\"".into());
-            }
-            if member.embedded && !at_member_declaration(workspace, source, file, cursor, member) {
-                return Some(
-                    "an embedded field must be renamed at its declaration (since it renames the type too)"
-                        .into(),
-                );
-            }
-            None
-        }
-        _ => None,
+    if target_name(source, target) == "_" {
+        return Some("can't rename \"_\"".into());
     }
+    if let Target::Member(member) = target
+        && member.embedded
+        && !at_member_declaration(workspace, source, file, cursor, member)
+    {
+        return Some(
+            "an embedded field must be renamed at its declaration (since it renames the type too)"
+                .into(),
+        );
+    }
+    None
 }
 
 /// Whether the cursor is exactly on this member's declaration identifier.
@@ -789,11 +675,11 @@ impl<'a> Context<'a> {
                     started,
                 )?;
                 push_location_edits(&mut rows, locations);
-                rows.push(RenameEdit {
-                    file: target_file.clone(),
-                    range: SourceRange::indexed_selection(&symbol.selection()),
-                    text: RenameText::Name,
-                });
+                push_name_edit(
+                    &mut rows,
+                    target_file,
+                    SourceRange::indexed_selection(&symbol.selection()),
+                );
                 self.embedded_type_consequences(target_file.as_path(), symbol, &mut rows)?;
             }
             Target::Member(key) => {
@@ -807,31 +693,19 @@ impl<'a> Context<'a> {
                 let locations = self.member_references(identity, &index, true, file)?;
                 push_location_edits(&mut rows, locations);
                 if let Some(range) = member_declaration_range(self.workspace(), &member) {
-                    rows.push(RenameEdit {
-                        file: member.file.clone(),
-                        range,
-                        text: RenameText::Name,
-                    });
+                    push_name_edit(&mut rows, member.file, range);
                 }
             }
             Target::Local { selection, spans } => {
                 let source = self.source();
                 let map = self.source_map();
                 for span in spans {
-                    rows.push(RenameEdit {
-                        file: file.to_path_buf(),
-                        range: SourceRange::new(&map, span.clone()),
-                        text: RenameText::Name,
-                    });
+                    push_name_edit(&mut rows, file, SourceRange::new(&map, span.clone()));
                 }
                 if !spans.contains(selection) {
-                    rows.push(RenameEdit {
-                        file: file.to_path_buf(),
-                        range: SourceRange::new(&map, selection.clone()),
-                        text: RenameText::Name,
-                    });
+                    push_name_edit(&mut rows, file, SourceRange::new(&map, selection.clone()));
                 }
-                if let Some(owner) = self.receiver_declaration(source, selection)? {
+                if let Some(owner) = self.receiver_declaration(source, selection) {
                     self.receiver_group_edits(file, &owner, old_name, new_name, &mut rows)?;
                 }
             }
@@ -875,20 +749,12 @@ impl<'a> Context<'a> {
                 let locations =
                     self.inline_field_references(decl_file, selection, name, file, true)?;
                 push_location_edits(&mut rows, locations);
-                rows.push(RenameEdit {
-                    file: decl_file.clone(),
-                    range,
-                    text: RenameText::Name,
-                });
+                push_name_edit(&mut rows, decl_file, range);
             }
             Target::Label { spans } => {
                 let map = self.source_map();
                 for span in spans {
-                    rows.push(RenameEdit {
-                        file: file.to_path_buf(),
-                        range: SourceRange::new(&map, span.clone()),
-                        text: RenameText::Name,
-                    });
+                    push_name_edit(&mut rows, file, SourceRange::new(&map, span.clone()));
                 }
             }
         }
@@ -897,38 +763,13 @@ impl<'a> Context<'a> {
 
     /// Recognizes a receiver declaration at the selection and returns the
     /// receiver type base name.
-    fn receiver_declaration(
-        &self,
-        source: &str,
-        selection: &Range<usize>,
-    ) -> Result<Option<String>, (i32, String)> {
-        let file = self.file();
-        let Some(stub) = self.workspace().files.get(file) else {
-            return Ok(None);
-        };
-        for symbol in &stub.symbols {
-            if !symbol.is_method() || symbol.receiver.is_none() {
-                continue;
-            }
-            let Some(declaration) = symbol.declaration() else {
-                continue;
-            };
-            if !(declaration.start <= selection.start && selection.start < symbol.start) {
-                continue;
-            }
-            let header = &source[declaration.start..symbol.start];
-            let Some(token) = Lexer::new(header).find(|token| token.kind == TokenKind::Ident)
-            else {
-                continue;
-            };
-            let span = declaration.start + token.span.start..declaration.start + token.span.end;
-            if span == *selection {
-                return Ok(Some(
-                    receiver_base(symbol.receiver.as_deref().unwrap_or("")).to_owned(),
-                ));
-            }
-        }
-        Ok(None)
+    fn receiver_declaration(&self, source: &str, selection: &Range<usize>) -> Option<String> {
+        let stub = self.workspace().files.get(self.file())?;
+        stub.symbols.iter().find_map(|symbol| {
+            let receiver = symbol.receiver.as_deref().filter(|_| symbol.is_method())?;
+            (receiver_span(source, symbol).as_ref() == Some(selection))
+                .then(|| receiver.trim_start_matches('*').to_owned())
+        })
     }
 
     /// gopls renames receivers of every other method of the same type when the
@@ -1506,38 +1347,9 @@ fn link_segment(
 // ---------------------------------------------------------------------------
 
 fn finalize(mut edits: Vec<RenameEdit>) -> Vec<RenameEdit> {
-    edits.sort_by(|left, right| {
-        left.file
-            .cmp(&right.file)
-            .then_with(|| left.range.start.line.cmp(&right.range.start.line))
-            .then_with(|| {
-                left.range
-                    .start
-                    .utf16_column
-                    .cmp(&right.range.start.utf16_column)
-            })
-            .then_with(|| left.range.end.line.cmp(&right.range.end.line))
-            .then_with(|| {
-                left.range
-                    .end
-                    .utf16_column
-                    .cmp(&right.range.end.utf16_column)
-            })
-    });
+    edits.sort_by(|left, right| (&left.file, left.range).cmp(&(&right.file, right.range)));
     edits.dedup_by(|left, right| {
-        left.file == right.file
-            && left.range.start.line == right.range.start.line
-            && left.range.start.utf16_column == right.range.start.utf16_column
-            && left.range.end.line == right.range.end.line
-            && left.range.end.utf16_column == right.range.end.utf16_column
-            && match (&left.text, &right.text) {
-                (RenameText::Name, RenameText::Name) => true,
-                (
-                    RenameText::ImportPrefix { imported: left },
-                    RenameText::ImportPrefix { imported: right },
-                ) => left == right,
-                _ => false,
-            }
+        left.file == right.file && left.range == right.range && left.text == right.text
     });
     edits
 }
@@ -1556,38 +1368,22 @@ fn target_name(source: &str, target: &Target) -> String {
     }
 }
 
-fn receiver_base(receiver: &str) -> &str {
-    receiver.trim_start_matches('*')
-}
-
 fn contains_span(span: &Range<usize>, offset: usize) -> bool {
     span.start <= offset && offset <= span.end
-}
-
-/// Identifier token containing the cursor, inclusive of its end boundary.
-fn ident_at(source: &str, offset: usize) -> Option<Range<usize>> {
-    Lexer::new(source)
-        .take_while(|token| token.span.start <= offset)
-        .find(|token| {
-            token.kind == TokenKind::Ident && token.span.start <= offset && offset <= token.span.end
-        })
-        .map(|token| token.span)
 }
 
 /// Cursor identifier with gopls' `*`-operand nudge: a selection on `*T` or
 /// `*expr` is treated as a selection on the following identifier.
 fn cursor_identifier(source: &str, offset: usize) -> Option<Range<usize>> {
-    if let Some(ident) = ident_at(source, offset) {
+    if let Some(ident) = identifier_at(source, offset) {
         return Some(ident);
     }
-    let mut tokens = Lexer::new(source)
-        .filter(|token| token.kind != TokenKind::Comment)
-        .peekable();
+    let mut tokens = Lexer::new(source);
     while let Some(token) = tokens.next() {
         if token.span.start > offset {
             return None;
         }
-        if token.span.start <= offset && offset <= token.span.end && token.kind == TokenKind::Mul {
+        if contains_span(&token.span, offset) && token.kind == TokenKind::Mul {
             return tokens
                 .next()
                 .filter(|next| next.kind == TokenKind::Ident)
@@ -1599,37 +1395,32 @@ fn cursor_identifier(source: &str, offset: usize) -> Option<Range<usize>> {
 
 /// Whether the identifier is used as a selector qualifier (`ident.`).
 fn qualifier_use(source: &str, ident: &Range<usize>) -> bool {
-    let mut tokens = Lexer::new(source).filter(|token| token.kind != TokenKind::Comment);
+    let mut tokens = Lexer::new(source);
     let mut previous = None;
     for token in tokens.by_ref() {
         if token.span.start == ident.start {
-            if token.kind != TokenKind::Ident || token.span != *ident {
-                return false;
-            }
-            let next = tokens.next();
-            return next.is_some_and(|next| next.kind == TokenKind::Period)
-                && !matches!(
-                    previous.map(|previous: crate::syntax::Token| previous.kind),
-                    Some(TokenKind::Period)
-                );
+            return token.kind == TokenKind::Ident
+                && token.span == *ident
+                && previous != Some(TokenKind::Period)
+                && tokens
+                    .next()
+                    .is_some_and(|next| next.kind == TokenKind::Period);
         }
         if token.span.start > ident.start {
             return false;
         }
-        previous = Some(token);
+        previous = Some(token.kind);
     }
     false
 }
 
 /// Package clause name span, if any.
 fn package_name_span(source: &str) -> Option<Range<usize>> {
-    let mut tokens = Lexer::new(source).filter(|token| token.kind != TokenKind::Comment);
-    let first = tokens.next()?;
-    if first.kind != TokenKind::Package {
-        return None;
-    }
-    let name = tokens.find(|token| token.kind != TokenKind::Semicolon)?;
-    (name.kind == TokenKind::Ident).then_some(name.span)
+    let mut tokens = Lexer::new(source);
+    (tokens.next()?.kind == TokenKind::Package)
+        .then(|| tokens.find(|token| token.kind != TokenKind::Semicolon))?
+        .filter(|name| name.kind == TokenKind::Ident)
+        .map(|name| name.span)
 }
 
 /// Whether the cursor is inside a `func` keyword of a declaration or literal.
@@ -1884,13 +1675,17 @@ fn utf16_to_byte_column(line: &str, utf16_column: u32) -> usize {
     line.len() + 1
 }
 
+fn push_name_edit(rows: &mut Vec<RenameEdit>, file: &Path, range: SourceRange) {
+    rows.push(RenameEdit {
+        file: file.to_path_buf(),
+        range,
+        text: RenameText::Name,
+    });
+}
+
 fn push_location_edits(rows: &mut Vec<RenameEdit>, locations: Vec<SourceLocation<'_>>) {
     for location in locations {
-        rows.push(RenameEdit {
-            file: location.file.to_path_buf(),
-            range: location.range,
-            text: RenameText::Name,
-        });
+        push_name_edit(rows, location.file, location.range);
     }
 }
 

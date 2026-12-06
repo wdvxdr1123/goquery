@@ -156,11 +156,7 @@ fn push_expr_type(expr_types: &mut Vec<([u32; 2], Operand)>, span: [u32; 2], op:
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use serde_json::json;
+    use std::path::Path;
 
     use crate::analysis::engine::check::RegionChecker;
     use crate::analysis::engine::check::decls::DeclTable;
@@ -168,55 +164,7 @@ mod tests {
     use crate::analysis::engine::scope::tree::ScopeTree;
     use crate::analysis::engine::types::{BasicKind, Constant, Mode, Operand, TypeArena};
     use crate::syntax::{self, ExprKind};
-    use crate::workspace::{self, Workspace};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempMod {
-        root: PathBuf,
-    }
-
-    impl TempMod {
-        fn new(name: &str, files: &[(&str, &str)]) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "goquery_record_{name}_{}_{id}_{nanos}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            for (rel, content) in files {
-                let path = root.join(rel);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).unwrap();
-                }
-                std::fs::write(&path, content).unwrap();
-            }
-            Self { root }
-        }
-
-        fn workspace(&self) -> Workspace {
-            let mut ws = Workspace::default();
-            ws.initialize(&json!({
-                "rootUri": workspace::uri(&self.root),
-                "initializationOptions": {
-                    "goroot": "",
-                    "fileWatch": false,
-                }
-            }))
-            .unwrap();
-            ws
-        }
-    }
-
-    impl Drop for TempMod {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
+    use crate::workspace::{TempMod, Workspace};
 
     fn check_func_region<'a>(
         ws: &'a Workspace,

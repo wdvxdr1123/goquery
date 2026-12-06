@@ -25,6 +25,19 @@ pub(super) fn calls_at(
     calls(workspace, sema, file, source, offset, scan)
 }
 
+fn has_format_literal_arg(source: &str, arg_spans: &[[u32; 2]]) -> bool {
+    arg_spans.iter().any(|&[start, end]| {
+        source
+            .get(start as usize..end as usize)
+            .is_some_and(|text| {
+                (text.contains('%') || text.contains('\\'))
+                    && is_single_string_literal(text)
+                    && syntax::decode_string_literal(text.trim())
+                        .is_some_and(|bytes| bytes.contains(&b'%'))
+            })
+    })
+}
+
 /// Collects printf-like calls enclosing `cursor` from an already-checked region view,
 /// avoiding a second lex and semantic check of the cursor region.
 pub(super) fn collect_cursor_calls<'a>(
@@ -40,26 +53,13 @@ pub(super) fn collect_cursor_calls<'a>(
         if candidates >= MAX_PRINTF_CALLS {
             break;
         }
-        if call.is_conversion || call.arg_spans.is_empty() {
-            continue;
-        }
         let span = call.span[0] as usize..call.span[1] as usize;
-        if !(span.start <= cursor && cursor < span.end) {
-            continue;
-        }
-        if call.open_paren != 0 && cursor < call.open_paren as usize {
-            continue;
-        }
-        if !call.arg_spans.iter().any(|&[start, end]| {
-            source
-                .get(start as usize..end as usize)
-                .is_some_and(|text| {
-                    (text.contains('%') || text.contains('\\'))
-                        && is_single_string_literal(text)
-                        && syntax::decode_string_literal(text.trim())
-                            .is_some_and(|bytes| bytes.contains(&b'%'))
-                })
-        }) {
+        if call.is_conversion
+            || call.arg_spans.is_empty()
+            || !(span.start <= cursor && cursor < span.end)
+            || (call.open_paren != 0 && cursor < call.open_paren as usize)
+            || !has_format_literal_arg(source, call.arg_spans)
+        {
             continue;
         }
         candidates += 1;
@@ -77,13 +77,11 @@ pub(super) fn collect_cursor_calls<'a>(
             continue;
         };
         let format_span = fmt_span[0] as usize..fmt_span[1] as usize;
-        let Some(fmt_text) = source.get(format_span.clone()) else {
-            continue;
-        };
-        if !is_single_string_literal(fmt_text) {
-            continue;
-        }
-        if super::format_literal_directives(source, format_span.clone()).is_empty() {
+        if source
+            .get(format_span.clone())
+            .is_none_or(|t| !is_single_string_literal(t))
+            || super::format_literal_directives(source, format_span.clone()).is_empty()
+        {
             continue;
         }
         out.push(PrintfCall {
@@ -339,19 +337,10 @@ pub(crate) fn collect_region_format_directives<'a>(
         if *candidates >= MAX_PRINTF_CALLS {
             break;
         }
-        if call.is_conversion || call.arg_spans.is_empty() {
-            continue;
-        }
-        if !call.arg_spans.iter().any(|&[start, end]| {
-            source
-                .get(start as usize..end as usize)
-                .is_some_and(|text| {
-                    (text.contains('%') || text.contains('\\'))
-                        && is_single_string_literal(text)
-                        && syntax::decode_string_literal(text.trim())
-                            .is_some_and(|bytes| bytes.contains(&b'%'))
-                })
-        }) {
+        if call.is_conversion
+            || call.arg_spans.is_empty()
+            || !has_format_literal_arg(source, call.arg_spans)
+        {
             continue;
         }
         *candidates += 1;

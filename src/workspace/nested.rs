@@ -238,20 +238,7 @@ impl Workspace {
         {
             return None;
         }
-        let mut stub = crate::index::index_source(source);
-        stub.build_targets = self.build_membership(file, source);
-        stub.stamp = crate::index::DiskStamp::of(file);
-        if self.cgo_disabled && stub.imports.iter().any(|import| import.path == "C") {
-            return None;
-        }
-        let mut rewritten = false;
-        for import in &mut stub.imports {
-            rewritten |= self.sdk_import_identity(file, &mut import.path);
-        }
-        if rewritten {
-            stub.rebuild_import_filter();
-        }
-        Some(stub)
+        self.build_file_stub(file, source, None)
     }
 }
 

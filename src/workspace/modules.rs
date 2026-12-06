@@ -156,12 +156,7 @@ enum PlanAction {
 }
 
 impl Workspace {
-    /// Module identity for an import served by an offline dependency mount.
-    /// `prefix` is the module path matched against the import string (used to
-    /// derive the trailing package suffix); `module`/`version` are the resolved
-    /// module identity after `replace` directives, as gopls reports it in
-    /// documentation links. Main-module and std imports return none.
-    pub(crate) fn import_module(&self, import: &str) -> Option<ImportModule<'_>> {
+    pub(super) fn dependency_module_for(&self, import: &str) -> Option<(&Path, &str)> {
         let (root, module) = self
             .modules
             .iter()
@@ -172,9 +167,16 @@ impl Workspace {
                         .is_some_and(|suffix| suffix.starts_with('/'))
             })
             .max_by_key(|(_, module)| module.len())?;
-        if self.roots.contains(root) || module == "std" {
-            return None;
-        }
+        (!self.roots.contains(root) && module != "std").then_some((root.as_path(), module.as_str()))
+    }
+
+    /// Module identity for an import served by an offline dependency mount.
+    /// `prefix` is the module path matched against the import string (used to
+    /// derive the trailing package suffix); `module`/`version` are the resolved
+    /// module identity after `replace` directives, as gopls reports it in
+    /// documentation links. Main-module and std imports return none.
+    pub(crate) fn import_module(&self, import: &str) -> Option<ImportModule<'_>> {
+        let (root, module) = self.dependency_module_for(import)?;
         let resolved = self.module_cache.as_ref().and_then(|cache| {
             let relative = root.strip_prefix(cache).ok()?.to_str()?;
             let (escaped_path, escaped_version) = relative.rsplit_once('@')?;
@@ -185,13 +187,13 @@ impl Workspace {
         });
         match resolved {
             Some((resolved_module, version)) => Some(ImportModule {
-                prefix: module.as_str(),
+                prefix: module,
                 module: resolved_module,
                 version: Some(version),
             }),
             None => Some(ImportModule {
-                prefix: module.as_str(),
-                module: module.clone(),
+                prefix: module,
+                module: module.to_owned(),
                 version: None,
             }),
         }

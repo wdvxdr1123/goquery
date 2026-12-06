@@ -153,32 +153,18 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         env_pairs: &[(&str, TypeId)],
         const_exprs: &[(ExprId, Operand)],
     ) -> Option<TypeId> {
-        let file = self.file;
         let file_offset = Some(self.file_offset(abs_offset));
-        let decls = &mut *self.decls;
-        let mut const_eval = |arena: &mut TypeArena<'a>,
-                              origin: &std::path::Path,
-                              source: &str,
-                              parsed: &syntax::TypeSyntax,
-                              expr_id: ExprId| {
-            const_exprs
-                .iter()
-                .find(|(id, _)| *id == expr_id)
-                .map(|(_, op)| *op)
-                .or_else(|| decls.eval_const_expr(arena, origin, source, parsed, expr_id))
-        };
-        let ty = self
-            .arena
-            .lower_type_syntax_with_eval(
-                file,
-                text,
-                parsed,
-                file_offset,
-                env_pairs,
-                &mut const_eval,
-            )
-            .ok()?;
-        self.arena.validate_type(ty).map(|()| ty)
+        lower_parsed_with_eval(
+            self.arena,
+            self.decls,
+            self.file,
+            file_offset,
+            text,
+            parsed,
+            None,
+            env_pairs,
+            const_exprs,
+        )
     }
 
     fn resolve_type_text_parsed(
@@ -189,32 +175,18 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         const_exprs: &[(ExprId, Operand)],
     ) -> Option<TypeId> {
         let env_pairs = collect_visible_type_env(self.region, &self.env, self.source, abs_offset);
-        let file = self.file;
         let file_offset = Some(self.file_offset(abs_offset));
-        let decls = &mut *self.decls;
-        let mut const_eval = |arena: &mut TypeArena<'a>,
-                              origin: &std::path::Path,
-                              source: &str,
-                              parsed: &syntax::TypeSyntax,
-                              expr_id: ExprId| {
-            const_exprs
-                .iter()
-                .find(|(id, _)| *id == expr_id)
-                .map(|(_, op)| *op)
-                .or_else(|| decls.eval_const_expr(arena, origin, source, parsed, expr_id))
-        };
-        let ty = self
-            .arena
-            .lower_type_syntax_with_eval(
-                file,
-                text,
-                parsed,
-                file_offset,
-                &env_pairs,
-                &mut const_eval,
-            )
-            .ok()?;
-        self.arena.validate_type(ty).map(|()| ty)
+        lower_parsed_with_eval(
+            self.arena,
+            self.decls,
+            self.file,
+            file_offset,
+            text,
+            parsed,
+            None,
+            &env_pairs,
+            const_exprs,
+        )
     }
 
     fn lower_parsed_type_node(
@@ -226,33 +198,18 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         const_exprs: &[(ExprId, Operand)],
     ) -> Option<TypeId> {
         let env_pairs = collect_visible_type_env(self.region, &self.env, self.source, abs_offset);
-        let file = self.file;
         let file_offset = Some(self.file_offset(abs_offset));
-        let decls = &mut *self.decls;
-        let mut const_eval = |arena: &mut TypeArena<'a>,
-                              origin: &std::path::Path,
-                              source: &str,
-                              parsed: &syntax::TypeSyntax,
-                              expr_id: ExprId| {
-            const_exprs
-                .iter()
-                .find(|(id, _)| *id == expr_id)
-                .map(|(_, op)| *op)
-                .or_else(|| decls.eval_const_expr(arena, origin, source, parsed, expr_id))
-        };
-        let ty = self
-            .arena
-            .lower_type_node_with_eval(
-                file,
-                text,
-                parsed,
-                node_id,
-                file_offset,
-                &env_pairs,
-                &mut const_eval,
-            )
-            .ok()?;
-        self.arena.validate_type(ty).map(|()| ty)
+        lower_parsed_with_eval(
+            self.arena,
+            self.decls,
+            self.file,
+            file_offset,
+            text,
+            parsed,
+            Some(node_id),
+            &env_pairs,
+            const_exprs,
+        )
     }
 
     pub(in crate::analysis::engine::check) fn check_type_references(
@@ -457,30 +414,17 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
 
         if has_tree {
             for field in parsed.field_nodes() {
-                if field.embedded {
-                    continue;
-                }
-                let Some(name_r) = &field.name else {
+                let Some(name_r) = (!field.embedded)
+                    .then_some(&field.name)
+                    .and_then(|n| n.as_ref())
+                else {
                     continue;
                 };
                 let name_range = name_r.start as usize..name_r.end as usize;
-                if text.get(name_range.clone()) == Some("_") {
+                let Some(abs_span) = self.record_field_def(text, abs_offset, name_range, owner_sym)
+                else {
                     continue;
-                }
-                let abs_span = [
-                    (abs_offset + name_range.start) as u32,
-                    (abs_offset + name_range.end) as u32,
-                ];
-                self.record_def(
-                    abs_span,
-                    ObjectRef::Field(MemberDeclId {
-                        file: self.file,
-                        owner: owner_sym,
-                        selection: abs_span,
-                        embedded: false,
-                        builtin: false,
-                    }),
-                );
+                };
                 if self.record_mask.contains(RecordMask::TYPES)
                     && let Some(ty) = self.lower_parsed_type_node(
                         text,
@@ -502,23 +446,9 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
             }
         } else {
             for field in &parsed.fields {
-                if field.embedded || text.get(field.name.clone()) == Some("_") {
-                    continue;
+                if !field.embedded {
+                    self.record_field_def(text, abs_offset, field.name.clone(), owner_sym);
                 }
-                let abs_span = [
-                    (abs_offset + field.name.start) as u32,
-                    (abs_offset + field.name.end) as u32,
-                ];
-                self.record_def(
-                    abs_span,
-                    ObjectRef::Field(MemberDeclId {
-                        file: self.file,
-                        owner: owner_sym,
-                        selection: abs_span,
-                        embedded: false,
-                        builtin: false,
-                    }),
-                );
             }
         }
 
@@ -556,22 +486,11 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                             continue;
                         };
                         let name_range = name_r.start as usize..name_r.end as usize;
-                        if text.get(name_range.clone()) == Some("_") {
-                            continue;
-                        }
-                        let abs_span = [
-                            (abs_offset + name_range.start) as u32,
-                            (abs_offset + name_range.end) as u32,
-                        ];
-                        let Some(local_id) = self.region.scopes.signature_name(abs_span, kind)
+                        let Some((abs_span, local_id)) =
+                            self.record_sig_name_def(text, abs_offset, name_range, kind)
                         else {
-                            self.region.uses_complete = false;
                             continue;
                         };
-                        self.region.extend_binding_storage();
-                        if let Some(object) = self.local_object(local_id) {
-                            self.record_def(abs_span, object);
-                        }
                         let ty = self
                             .lower_parsed_type_node(
                                 text,
@@ -588,49 +507,124 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                                 }
                             });
                         if let Some(ty) = ty {
-                            self.region.set_local_type(
-                                local_id,
-                                Operand {
-                                    mode: Mode::Variable,
-                                    ty,
-                                    value: None,
-                                },
-                            );
-                            self.record_type_and_value(
-                                abs_span,
-                                Operand {
-                                    mode: Mode::Variable,
-                                    ty,
-                                    value: None,
-                                },
-                            );
+                            let op = Operand {
+                                mode: Mode::Variable,
+                                ty,
+                                value: None,
+                            };
+                            self.region.set_local_type(local_id, op);
+                            self.record_type_and_value(abs_span, op);
                         }
                     }
                 }
             }
         } else {
             for sig_name in &parsed.signature_names {
-                if text.get(sig_name.name.clone()) == Some("_") {
-                    continue;
-                }
-                let abs_span = [
-                    (abs_offset + sig_name.name.start) as u32,
-                    (abs_offset + sig_name.name.end) as u32,
-                ];
                 let kind = match sig_name.kind {
                     syntax::SignatureNameKind::Parameter => LocalBindingKind::Param,
                     syntax::SignatureNameKind::Result => LocalBindingKind::NamedResult,
                 };
-                let Some(local_id) = self.region.scopes.signature_name(abs_span, kind) else {
-                    self.region.uses_complete = false;
-                    continue;
-                };
-                self.region.extend_binding_storage();
-                if let Some(object) = self.local_object(local_id) {
-                    self.record_def(abs_span, object);
-                }
+                self.record_sig_name_def(text, abs_offset, sig_name.name.clone(), kind);
             }
         }
         const_exprs
     }
+
+    fn record_field_def(
+        &mut self,
+        text: &str,
+        abs_offset: usize,
+        name_range: Range<usize>,
+        owner: Option<&'a crate::index::IndexedSymbol>,
+    ) -> Option<[u32; 2]> {
+        if text.get(name_range.clone()) == Some("_") {
+            return None;
+        }
+        let abs_span = [
+            (abs_offset + name_range.start) as u32,
+            (abs_offset + name_range.end) as u32,
+        ];
+        self.record_def(
+            abs_span,
+            ObjectRef::Field(MemberDeclId {
+                file: self.file,
+                owner,
+                selection: abs_span,
+                embedded: false,
+                builtin: false,
+            }),
+        );
+        Some(abs_span)
+    }
+
+    fn record_sig_name_def(
+        &mut self,
+        text: &str,
+        abs_offset: usize,
+        name_range: Range<usize>,
+        kind: LocalBindingKind,
+    ) -> Option<([u32; 2], crate::analysis::engine::obj::LocalId)> {
+        if text.get(name_range.clone()) == Some("_") {
+            return None;
+        }
+        let abs_span = [
+            (abs_offset + name_range.start) as u32,
+            (abs_offset + name_range.end) as u32,
+        ];
+        let Some(local_id) = self.region.scopes.signature_name(abs_span, kind) else {
+            self.region.uses_complete = false;
+            return None;
+        };
+        self.region.extend_binding_storage();
+        if let Some(object) = self.local_object(local_id) {
+            self.record_def(abs_span, object);
+        }
+        Some((abs_span, local_id))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_parsed_with_eval<'a>(
+    arena: &mut TypeArena<'a>,
+    decls: &mut crate::analysis::engine::check::decls::DeclTable<'a>,
+    file: &'a std::path::Path,
+    file_offset: Option<usize>,
+    text: &str,
+    parsed: &syntax::TypeSyntax,
+    node_id: Option<TypeNodeId>,
+    env_pairs: &[(&str, TypeId)],
+    const_exprs: &[(ExprId, Operand)],
+) -> Option<TypeId> {
+    let mut const_eval = |arena: &mut TypeArena<'a>,
+                          origin: &std::path::Path,
+                          source: &str,
+                          parsed: &syntax::TypeSyntax,
+                          expr_id: ExprId| {
+        const_exprs
+            .iter()
+            .find(|(id, _)| *id == expr_id)
+            .map(|(_, op)| *op)
+            .or_else(|| decls.eval_const_expr(arena, origin, source, parsed, expr_id))
+    };
+    let ty = match node_id {
+        Some(node_id) => arena.lower_type_node_with_eval(
+            file,
+            text,
+            parsed,
+            node_id,
+            file_offset,
+            env_pairs,
+            &mut const_eval,
+        ),
+        None => arena.lower_type_syntax_with_eval(
+            file,
+            text,
+            parsed,
+            file_offset,
+            env_pairs,
+            &mut const_eval,
+        ),
+    }
+    .ok()?;
+    arena.validate_type(ty).map(|()| ty)
 }

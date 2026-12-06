@@ -17,7 +17,7 @@ pub(crate) use declarations::stub_with_identifiers;
 pub use expression::parse_expression;
 pub use file::validate_file;
 pub(crate) use file::validate_file_with_imports;
-pub(crate) use imports::{qualified_prefixes, visit_import_spans};
+pub(crate) use imports::{ImportSpec, qualified_prefixes, visit_import_spans};
 pub use signature::{
     parse_literal_signature, parse_method_signature, parse_signature, parse_type_parameters,
 };

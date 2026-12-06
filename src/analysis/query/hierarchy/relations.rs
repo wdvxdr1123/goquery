@@ -10,7 +10,7 @@ use crate::syntax::{MemberKind, TypeConstructor, TypeInfo};
 use crate::workspace::Workspace;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct MethodSet<'a> {
     file: &'a Path,
@@ -121,9 +121,7 @@ impl<'a> Search<'a> {
             let concrete_member = concrete.members[id];
             // A cheap shape mismatch rejects before either side is rendered.
             if let (Some(left), Some(right)) = (self.shape(concrete_member), self.shape(*required))
-                && (left.parameters != right.parameters
-                    || left.results != right.results
-                    || left.variadic != right.variadic)
+                && left != right
             {
                 return false;
             }
@@ -376,7 +374,6 @@ impl<'a, View> Context<'a, View> {
         } else {
             0
         };
-        let collect_phase = Instant::now();
         let mut indexed = true;
         // Packages that shadow a predeclared type name; only those need the
         // expensive universe-name resolution below.
@@ -471,50 +468,9 @@ impl<'a, View> Context<'a, View> {
         if inventory {
             candidates.propagate_local_aliases(indexed);
         }
-        let collect_time = collect_phase.elapsed();
-        // The complete owner inventory is only a negative candidate filter;
-        // native method traversal replaces the former receiver/member index.
         indexed &= inventory;
-        let index_time = Duration::ZERO;
-        let mut visited = 0;
-        let mut sets = 0;
-        let mut set_time = Duration::ZERO;
-        let mut match_time = Duration::ZERO;
-        let mut coverage_time = Duration::ZERO;
-        let mut coverage_unknown = 0usize;
-        let mut fallback_time = Duration::ZERO;
-        let mut fallback_calls = 0usize;
-        let mut no_info = 0usize;
-        let mut interfaces = 0usize;
-        let mut embedded_interfaces = 0usize;
-        let mut plain_candidates = 0usize;
-        let mut filter_time = Duration::ZERO;
-        let mut files_seen = 0usize;
-        let mut symbols_seen = 0usize;
-        let mut types_seen = 0usize;
-        let mut file_time = Duration::ZERO;
-        let mut constructor_kinds = BTreeMap::new();
-        let mut possible_calls = 0usize;
-        let mut possible_time = Duration::ZERO;
+        let mut visited = 0usize;
         let mut target_shapes: FxHashMap<&'a str, Option<MethodShape>> = FxHashMap::default();
-        let mut fast_plain = 0usize;
-        let mut fast_no_inventory = 0usize;
-        let mut fast_rejected = 0usize;
-        let mut fast_matched = 0usize;
-        let mut sub_iface = 0usize;
-        let mut sub_embedded = 0usize;
-        let mut sub_target = 0usize;
-        let mut sub_incomplete = 0usize;
-        let mut sub_none = 0usize;
-        let mut fast_find_missing = 0usize;
-        let mut fast_unknown = 0usize;
-        let mut coverage_full = 0usize;
-        let mut empty_sets = 0usize;
-        let mut mask_full = 0usize;
-        let mut coverage_possible = 0usize;
-        let mut coverage_impossible = 0usize;
-        let mut shape_none = 0usize;
-        let mut fast_mask_full = 0usize;
         if self.workspace.trace.queries {
             eprintln!(
                 "type hierarchy: {} {} begins",
@@ -522,10 +478,8 @@ impl<'a, View> Context<'a, View> {
                 if supers { "supertypes" } else { "subtypes" }
             );
         }
-        let loop_phase = Instant::now();
         for (path, stub) in &self.workspace.files {
             self.check_cancelled()?;
-            let file_phase = self.workspace.trace.queries.then(Instant::now);
             if self.workspace.is_detached(path) != detached_target
                 || !self.workspace.hierarchy_scope(file, path)
                 || method_packages.as_ref().is_some_and(|packages| {
@@ -540,77 +494,22 @@ impl<'a, View> Context<'a, View> {
                 // Preserve the indexed candidate-type cap even when an entire
                 // unreachable package is pruned before inspecting its types.
                 if indexed {
-                    visited += stub
-                        .symbols
-                        .iter()
-                        .filter(|symbol| symbol.is_type())
-                        .count();
-                    if visited > 16_384 {
-                        return Err((
-                            crate::error::REQUEST_FAILED,
-                            "type hierarchy exceeds 16384 candidate types".into(),
-                        ));
-                    }
+                    charge_visited(
+                        &mut visited,
+                        stub.symbols.iter().filter(|s| s.is_type()).count(),
+                    )?;
                 }
                 continue;
             }
-            if self.workspace.trace.queries {
-                files_seen += 1;
-                symbols_seen += stub.symbols.len();
-                if let Some(phase) = file_phase {
-                    file_time += phase.elapsed();
-                }
-            }
             for candidate in stub.symbols.iter().filter(|symbol| symbol.is_type()) {
                 self.check_cancelled()?;
-                if self.workspace.trace.queries {
-                    types_seen += 1;
-                }
-                let filter_phase = self.workspace.trace.queries.then(Instant::now);
-                // The indexed path preserves the recorded candidate budget over
-                // every declared type; the overflow fallback charges the work
-                // budget only for types that survive metadata narrowing.
                 if indexed {
-                    visited += 1;
-                    if visited > 16_384 {
-                        return Err((
-                            crate::error::REQUEST_FAILED,
-                            "type hierarchy exceeds 16384 candidate types".into(),
-                        ));
-                    }
+                    charge_visited(&mut visited, 1)?;
                 }
                 if path == file && candidate.start == target.owner.start {
                     continue;
                 }
-                if self.workspace.trace.queries && supers {
-                    match &candidate.type_info {
-                        None => {
-                            no_info += 1;
-                            if no_info <= 5 {
-                                eprintln!(
-                                    "type hierarchy no_info: {} {}",
-                                    path.display(),
-                                    candidate.name
-                                );
-                            }
-                        }
-                        Some(info) => {
-                            if info.is_interface() {
-                                interfaces += 1;
-                                if !info.embedded.is_empty() {
-                                    embedded_interfaces += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let leaf = candidate.leaf
-                    || candidate.type_info.as_ref().is_some_and(|info| {
-                        info.embeddings_complete
-                            && !info.is_interface()
-                            && info.target.is_none()
-                            && info.embedded.is_empty()
-                    });
+                let leaf = candidate.leaf || plain_declaration(candidate);
                 if !supers
                     && indexed
                     && leaf
@@ -623,41 +522,26 @@ impl<'a, View> Context<'a, View> {
                 {
                     continue;
                 }
-                if candidate.alias {
-                    continue;
-                }
-                if candidate
-                    .type_info
-                    .as_ref()
-                    .and_then(|info| info.target.as_ref())
-                    .is_some_and(|target| target.alias)
+                if candidate.alias
+                    || candidate
+                        .type_info
+                        .as_ref()
+                        .and_then(|info| info.target.as_ref())
+                        .is_some_and(|target| target.alias)
                 {
                     continue;
                 }
                 if supers {
-                    // Declaration flags already proved the written underlying
-                    // constructor: only interfaces can be supertypes of a concrete
-                    // query. Named/unknown headers stay candidates and continue
-                    // through the exact metadata walk.
-                    if self.workspace.trace.queries {
-                        *constructor_kinds.entry(candidate.constructor).or_insert(0) += 1;
-                    }
                     match candidate.constructor {
                         TypeConstructor::Interface => {}
                         TypeConstructor::Unknown | TypeConstructor::Named => {
-                            let phase = self.workspace.trace.queries.then(Instant::now);
-                            let possible = candidates.possible_interface(
+                            if !candidates.possible_interface(
                                 self.workspace,
                                 path,
                                 candidate,
                                 &shadowing,
                                 shadowing_complete,
-                            );
-                            if let Some(phase) = phase {
-                                possible_calls += 1;
-                                possible_time += phase.elapsed();
-                            }
-                            if !possible {
+                            ) {
                                 continue;
                             }
                         }
@@ -687,11 +571,8 @@ impl<'a, View> Context<'a, View> {
                             continue;
                         }
                     }
-                }
-                // Every proved direct interface method is necessary. Unknown
-                // inventories remain candidates and still undergo full merging.
-                if supers
-                    && candidate.type_info.as_ref().is_some_and(|info| {
+                    // Every proved direct interface method is necessary.
+                    if candidate.type_info.as_ref().is_some_and(|info| {
                         info.is_interface()
                             && info.embeddings_complete
                             && info.members.iter().any(|name| {
@@ -703,11 +584,10 @@ impl<'a, View> Context<'a, View> {
                                         name,
                                     ))
                             })
-                    })
-                {
-                    continue;
-                }
-                if !supers {
+                    }) {
+                        continue;
+                    }
+                } else {
                     // O(1) 64-bit bitmask rejection for plain interfaces with no
                     // embeddings (works for any required method count, even > 64).
                     if let Some(info) = candidate.type_info.as_ref()
@@ -718,20 +598,17 @@ impl<'a, View> Context<'a, View> {
                     {
                         continue;
                     }
-                    let restricted = if mask_enabled {
-                        candidates.restricted_mask(
-                            path,
-                            stub.package.as_str(),
-                            candidate.name.as_str(),
-                        )
-                    } else {
-                        None
-                    };
+                    let restricted = mask_enabled
+                        .then(|| {
+                            candidates.restricted_mask(
+                                path,
+                                stub.package.as_str(),
+                                candidate.name.as_str(),
+                            )
+                        })
+                        .flatten();
                     let needs_coverage = match restricted {
-                        Some(mask) if mask & full_mask == full_mask => {
-                            mask_full += 1;
-                            false
-                        }
+                        Some(mask) if mask & full_mask == full_mask => false,
                         Some(_)
                             if plain_declaration(candidate) || isolated_constructor(candidate) =>
                         {
@@ -740,85 +617,39 @@ impl<'a, View> Context<'a, View> {
                         _ => true,
                     };
                     if needs_coverage {
-                        let coverage_phase = self.workspace.trace.queries.then(Instant::now);
-                        let required_coverage = if mask_enabled {
-                            candidates
-                                .coverage(
-                                    self.workspace,
-                                    path,
-                                    candidate,
-                                    &required,
-                                    0,
-                                    &shadowing,
-                                    shadowing_complete,
-                                )
-                                .map(|coverage| coverage & full_mask == full_mask)
-                        } else {
-                            None
-                        };
-                        if let Some(phase) = coverage_phase {
-                            coverage_time += phase.elapsed();
-                            if required_coverage.is_none() {
-                                coverage_unknown += 1;
-                            }
-                        }
-                        let possible = match required_coverage {
-                            Some(possible) => possible,
-                            None => {
-                                coverage_impossible += 1;
-                                let fallback_phase =
-                                    self.workspace.trace.queries.then(Instant::now);
-                                let possible = if indexed {
-                                    candidates.may_match(self.workspace, path, candidate, &required)
-                                } else {
-                                    candidates.may_match_ordinary(
+                        let required_coverage = mask_enabled
+                            .then(|| {
+                                candidates
+                                    .coverage(
                                         self.workspace,
                                         path,
                                         candidate,
                                         &required,
+                                        0,
+                                        &shadowing,
+                                        shadowing_complete,
                                     )
-                                };
-                                if let Some(phase) = fallback_phase {
-                                    fallback_time += phase.elapsed();
-                                    fallback_calls += 1;
-                                }
-                                possible
+                                    .map(|coverage| coverage & full_mask == full_mask)
+                            })
+                            .flatten();
+                        let possible = required_coverage.unwrap_or_else(|| {
+                            if indexed {
+                                candidates.may_match(self.workspace, path, candidate, &required)
+                            } else {
+                                candidates.may_match_ordinary(
+                                    self.workspace,
+                                    path,
+                                    candidate,
+                                    &required,
+                                )
                             }
-                        };
+                        });
                         if !possible {
                             continue;
                         }
-                        coverage_possible += 1;
-                        coverage_full += 1;
                     }
                 }
-                if let Some(phase) = filter_phase {
-                    filter_time += phase.elapsed();
-                }
-                // A plain declaration exposes only its own receiver methods (the
-                // pointer method set is the union of both receiver forms). Check
-                // the small required-name set directly instead of materializing a
-                // method set for every same-named dependency type.
                 let mut fast_match = None;
-                if self.workspace.trace.queries && !supers {
-                    match candidate.type_info.as_ref() {
-                        None => sub_none += 1,
-                        Some(info) => {
-                            if info.is_interface() {
-                                sub_iface += 1;
-                            }
-                            if !info.embedded.is_empty() {
-                                sub_embedded += 1;
-                            }
-                            if info.target.is_some() {
-                                sub_target += 1;
-                            }
-                            if !info.embeddings_complete {
-                                sub_incomplete += 1;
-                            }
-                        }
-                    }
-                }
                 // A plain interface's method set is its complete direct member
                 // list; compare required methods directly for the subtype
                 // direction instead of merging a method set per candidate.
@@ -841,34 +672,17 @@ impl<'a, View> Context<'a, View> {
                             &info.members,
                         )
                     }) {
-                        Some(true) => {
-                            fast_matched += 1;
-                            fast_match = Some(true);
-                        }
-                        Some(false) => {
-                            fast_rejected += 1;
-                            continue;
-                        }
+                        Some(true) => fast_match = Some(true),
+                        Some(false) => continue,
                         None => {}
                     }
                 }
                 if fast_match.is_none() && !supers && !indexed {
-                    fast_plain += 1;
-                    if mask_enabled
-                        && candidates
-                            .restricted_mask(path, stub.package.as_str(), candidate.name.as_str())
-                            .is_some_and(|mask| mask & full_mask == full_mask)
-                    {
-                        fast_mask_full += 1;
-                    }
-                    let package = self
-                        .workspace
-                        .files
-                        .get(path)
-                        .map(|stub| stub.package.as_str());
-                    let restricted = package.and_then(|package| {
-                        candidates.restricted_methods(path, package, candidate.name.as_str())
-                    });
+                    let restricted = candidates.restricted_methods(
+                        path,
+                        stub.package.as_str(),
+                        candidate.name.as_str(),
+                    );
                     let owned;
                     let inventory: Option<&[(&PathBuf, &Symbol)]> = match restricted {
                         Some(methods) => Some(methods),
@@ -882,113 +696,85 @@ impl<'a, View> Context<'a, View> {
                             owned.as_deref()
                         }
                     };
-                    match inventory {
-                        Some(methods) => {
-                            let mut rejected = false;
-                            let mut unknown = false;
-                            let mut exact = true;
-                            for ((target_id, target_member), &name) in
-                                target.members.iter().zip(required.iter())
-                            {
-                                let Some((method_file, method)) = methods
-                                    .iter()
-                                    .find(|(_, symbol)| symbol.name == name)
-                                    .copied()
-                                else {
-                                    if plain_declaration(candidate)
-                                        || isolated_constructor(candidate)
-                                    {
-                                        // No promotion path exists: a plain
-                                        // declaration or a slice/map/func/chan/
-                                        // pointer/array underlying type can only
-                                        // expose its own receiver methods.
-                                        rejected = true;
-                                    } else {
-                                        // A promoted or embedded method could
-                                        // still provide this name; keep the full
-                                        // merge.
-                                        fast_find_missing += 1;
-                                        unknown = true;
-                                    }
-                                    break;
-                                };
-                                if crate::analysis::resolve::member_id(
-                                    self.workspace,
-                                    method_file,
-                                    name,
-                                ) != *target_id
-                                {
+                    if let Some(methods) = inventory {
+                        let mut rejected = false;
+                        let mut unknown = false;
+                        let mut exact = true;
+                        for ((target_id, target_member), &name) in
+                            target.members.iter().zip(required.iter())
+                        {
+                            let Some((method_file, method)) = methods
+                                .iter()
+                                .find(|(_, symbol)| symbol.name == name)
+                                .copied()
+                            else {
+                                if plain_declaration(candidate) || isolated_constructor(candidate) {
                                     rejected = true;
-                                    break;
+                                } else {
+                                    unknown = true;
                                 }
-                                let target_shape = *target_shapes
-                                    .entry(name)
-                                    .or_insert_with(|| search.receiver_shape(*target_member));
-                                match (search.method_shape(method_file, method), target_shape) {
-                                    (Some(candidate_shape), Some(target_shape)) => {
-                                        if candidate_shape.parameters != target_shape.parameters
-                                            || candidate_shape.results != target_shape.results
-                                            || candidate_shape.variadic != target_shape.variadic
-                                        {
-                                            rejected = true;
-                                            break;
-                                        }
-                                    }
-                                    _ => {
-                                        shape_none += 1;
-                                        fast_unknown += 1;
-                                        unknown = true;
+                                break;
+                            };
+                            if crate::analysis::resolve::member_id(
+                                self.workspace,
+                                method_file,
+                                name,
+                            ) != *target_id
+                            {
+                                rejected = true;
+                                break;
+                            }
+                            let target_shape = *target_shapes
+                                .entry(name)
+                                .or_insert_with(|| search.receiver_shape(*target_member));
+                            match (search.method_shape(method_file, method), target_shape) {
+                                (Some(candidate_shape), Some(target_shape)) => {
+                                    if candidate_shape != target_shape {
+                                        rejected = true;
                                         break;
                                     }
                                 }
-                                let matched = self.with_sema(|sema| {
-                                    search.signatures_match(
-                                        sema,
-                                        DeclId {
-                                            file: path,
-                                            symbol: candidate,
-                                        },
-                                        NamedObject {
-                                            name: &method.name,
-                                            object: ObjectRef::Method(MethodOrigin::Concrete(
-                                                DeclId {
-                                                    file: method_file,
-                                                    symbol: method,
-                                                },
-                                            )),
-                                        },
-                                        DeclId {
-                                            file: target.file,
-                                            symbol: target.owner,
-                                        },
-                                        *target_member,
-                                    )
-                                });
-                                if matched != Some(true) {
-                                    exact = false;
+                                _ => {
+                                    unknown = true;
                                     break;
                                 }
                             }
-                            if rejected && !unknown {
-                                fast_rejected += 1;
-                                continue;
-                            }
-                            if exact && !unknown && !rejected {
-                                fast_matched += 1;
-                                fast_match = Some(true);
+                            let matched = self.with_sema(|sema| {
+                                search.signatures_match(
+                                    sema,
+                                    DeclId {
+                                        file: path,
+                                        symbol: candidate,
+                                    },
+                                    NamedObject {
+                                        name: &method.name,
+                                        object: ObjectRef::Method(MethodOrigin::Concrete(DeclId {
+                                            file: method_file,
+                                            symbol: method,
+                                        })),
+                                    },
+                                    DeclId {
+                                        file: target.file,
+                                        symbol: target.owner,
+                                    },
+                                    *target_member,
+                                )
+                            });
+                            if matched != Some(true) {
+                                exact = false;
+                                break;
                             }
                         }
-                        None => fast_no_inventory += 1,
+                        if rejected && !unknown {
+                            continue;
+                        }
+                        if exact && !unknown && !rejected {
+                            fast_match = Some(true);
+                        }
                     }
                 }
                 if !indexed {
-                    visited += 1;
-                    if visited > 16_384 {
-                        return Err((
-                            crate::error::REQUEST_FAILED,
-                            "type hierarchy exceeds 16384 candidate types".into(),
-                        ));
-                    }
+                    charge_visited(&mut visited, 1)?;
                 }
                 let plain_interface = supers
                     && candidate.type_info.as_ref().is_some_and(|info| {
@@ -997,10 +783,6 @@ impl<'a, View> Context<'a, View> {
                             && info.embedded.is_empty()
                             && !info.members.is_empty()
                     });
-                if plain_interface && self.workspace.trace.queries {
-                    plain_candidates += 1;
-                }
-                let phase = self.workspace.trace.queries.then(Instant::now);
                 let candidate_set = (!plain_interface && fast_match.is_none()).then(|| {
                     self.with_sema(|sema| {
                         MethodSet::new(
@@ -1012,24 +794,15 @@ impl<'a, View> Context<'a, View> {
                         )
                     })
                 });
-                if let Some(phase) = phase {
-                    sets += 1;
-                    set_time += phase.elapsed();
-                }
                 if candidate_set
                     .as_ref()
                     .is_some_and(|set| set.members.is_empty())
                 {
-                    empty_sets += 1;
                     continue;
                 }
-                let phase = self.workspace.trace.queries.then(Instant::now);
                 let matches = match fast_match {
                     Some(matched) => matched,
                     None => match (&candidate_set, supers) {
-                        // For a private method query the package filter already
-                        // narrowed the search. Check IDs here and let the native
-                        // proof below compare each signature once.
                         (Some(set), true) if method_packages.is_some() => target.covers(set),
                         (Some(set), false) if method_packages.is_some() => set.covers(&target),
                         (Some(set), true) => {
@@ -1038,9 +811,6 @@ impl<'a, View> Context<'a, View> {
                         (Some(set), false) => {
                             self.with_sema(|sema| search.implements(sema, set, &target))
                         }
-                        // A plain interface's method set is exactly its complete
-                        // direct member list; compare the target's methods directly
-                        // instead of materializing another method set.
                         (None, _) => {
                             let members = candidate
                                 .type_info
@@ -1079,9 +849,6 @@ impl<'a, View> Context<'a, View> {
                         };
                         sema.relations().implementation_matches(concrete, interface) == Some(true)
                     });
-                if let Some(phase) = phase {
-                    match_time += phase.elapsed();
-                }
                 if matches {
                     let detail = self.type_package(path);
                     results.insert(
@@ -1106,22 +873,10 @@ impl<'a, View> Context<'a, View> {
                 }
             }
         }
-        let loop_time = loop_phase.elapsed();
         if self.workspace.trace.queries {
             eprintln!(
-                "type hierarchy: {visited} candidate types in {:?}; {sets} method sets in {set_time:?}; matching in {match_time:?}; index {index_time:?}; collect {collect_time:?}; loop {loop_time:?}; coverage {coverage_time:?} ({coverage_unknown} unknown); fallback {fallback_time:?} ({fallback_calls}); no_info {no_info}; interfaces {interfaces}; embedded_interfaces {embedded_interfaces}; plain {plain_candidates}; filter {filter_time:?}; files {files_seen}/{symbols_seen} symbols, {types_seen} types, filewalk {file_time:?}; constructors {constructor_kinds:?} possible {possible_calls} in {possible_time:?}; fast {fast_plain}/{fast_no_inventory}/{fast_rejected}/{fast_matched}; sub {sub_iface} iface, {sub_embedded} embedded, {sub_target} target, {sub_incomplete} incomplete, {sub_none} no_info; miss {fast_find_missing}/{fast_unknown}; coverage calls {} unknowns {} resolutions {} ({} underlying, {} declaration; qualified {} fast/{} slow; unqualified {} fast/{} slow) hits {} full {coverage_full} inventories {} empty_sets {empty_sets} mask_full {mask_full} cov_possible {coverage_possible} cov_impossible {coverage_impossible} shape_none {shape_none} fast_mask_full {fast_mask_full}; {} cached method relations",
+                "type hierarchy: {visited} candidate types in {:?}; {} cached method relations",
                 started.elapsed(),
-                candidates.coverage_calls,
-                candidates.coverage_unknowns,
-                candidates.resolution_calls,
-                candidates.underlying_calls,
-                candidates.declaration_calls,
-                candidates.qualified_fast,
-                candidates.qualified_slow,
-                candidates.unqualified_fast,
-                candidates.unqualified_slow,
-                candidates.resolution_hits,
-                candidates.inventories,
                 search.matches.len()
             );
         }
@@ -1129,7 +884,18 @@ impl<'a, View> Context<'a, View> {
     }
 }
 
-#[derive(Clone, Copy)]
+fn charge_visited(visited: &mut usize, count: usize) -> Result<(), (i32, String)> {
+    *visited += count;
+    if *visited > 16_384 {
+        return Err((
+            crate::error::REQUEST_FAILED,
+            "type hierarchy exceeds 16384 candidate types".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct MethodShape {
     parameters: usize,
     results: usize,

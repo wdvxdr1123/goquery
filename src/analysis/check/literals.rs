@@ -167,12 +167,35 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         ExprOutcome::invalid()
     }
 
-    fn check_inferred_array_literal(
+    fn check_assignable_expr(
+        &mut self,
+        expr_id: ExprId,
+        target_ty: TypeId,
+        int_bits: u32,
+        update: bool,
+    ) -> Option<Operand> {
+        let op = self.check_expr(expr_id, Some(target_ty))?;
+        if !self
+            .arena
+            .assignable(op, target_ty, int_bits)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        if update {
+            self.update_expr_type(expr_id, target_ty, int_bits);
+        }
+        Some(op)
+    }
+
+    fn check_indexed_elements(
         &mut self,
         elem_ty: TypeId,
         elements: &[ExprId],
+        array_len: Option<u64>,
+        update_expr: bool,
         int_bits: u32,
-    ) -> ExprOutcome<'a, 'b> {
+    ) -> Option<u64> {
         let mut next_idx: u64 = 0;
         let mut max_len: u64 = 0;
         let mut seen_indices = BTreeSet::new();
@@ -184,53 +207,47 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                 Some(ExprKind::KeyValue { key, value }) => (Some(*key), *value),
                 _ => (None, el_id),
             };
-            if let Some(key_id) = key_opt {
-                if let Some(key_op) = self.check_expr(key_id, None) {
-                    match self.arena.index_value(key_op, int_bits) {
-                        Some(Some(idx_val)) => {
-                            if !seen_indices.insert(idx_val) {
-                                ok = false;
-                            }
-                            next_idx = idx_val + 1;
-                            if next_idx > max_len {
-                                max_len = next_idx;
-                            }
-                        }
-                        _ => ok = false,
-                    }
-                } else {
-                    ok = false;
-                }
-            } else {
-                if !seen_indices.insert(next_idx) {
-                    ok = false;
-                }
-                next_idx += 1;
-                if next_idx > max_len {
-                    max_len = next_idx;
-                }
-            }
-
-            let elem_expected = self
-                .arena
-                .elided_composite_element_type(elem_ty)
-                .map(|_| elem_ty);
-            if let Some(val_op) = self.check_expr(val_id, elem_expected.or(Some(elem_ty))) {
-                if !self
-                    .arena
-                    .assignable(val_op, elem_ty, int_bits)
-                    .unwrap_or(false)
+            let idx = if let Some(key_id) = key_opt {
+                match self
+                    .check_expr(key_id, None)
+                    .and_then(|key_op| self.arena.index_value(key_op, int_bits))
                 {
-                    ok = false;
+                    Some(Some(idx_val)) => Some(idx_val),
+                    _ => {
+                        ok = false;
+                        None
+                    }
                 }
             } else {
+                Some(next_idx)
+            };
+            if let Some(idx_val) = idx {
+                if !seen_indices.insert(idx_val) || array_len.is_some_and(|len| idx_val >= len) {
+                    ok = false;
+                }
+                next_idx = idx_val + 1;
+                max_len = max_len.max(next_idx);
+            }
+            if self
+                .check_assignable_expr(val_id, elem_ty, int_bits, update_expr)
+                .is_none()
+            {
                 ok = false;
             }
         }
+        ok.then_some(max_len)
+    }
 
-        if !ok {
+    fn check_inferred_array_literal(
+        &mut self,
+        elem_ty: TypeId,
+        elements: &[ExprId],
+        int_bits: u32,
+    ) -> ExprOutcome<'a, 'b> {
+        let Some(max_len) = self.check_indexed_elements(elem_ty, elements, None, false, int_bits)
+        else {
             return ExprOutcome::invalid();
-        }
+        };
         self.arena
             .array(elem_ty, max_len)
             .map(|ty| {
@@ -251,11 +268,8 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
         elements: &[ExprId],
         int_bits: u32,
     ) -> ExprOutcome<'a, 'b> {
-        let mut ok = true;
-        if let Some(key_ty) = key_ty_opt {
-            if self.arena.constructor_map_keys(target_ty).is_none() {
-                ok = false;
-            }
+        let ok = if let Some(key_ty) = key_ty_opt {
+            let mut ok = self.arena.constructor_map_keys(target_ty).is_some();
             let mut seen_int_keys = BTreeSet::new();
             for &el_id in elements {
                 self.arena.reset_steps();
@@ -268,107 +282,47 @@ impl<'a, 'b> RegionChecker<'a, 'b> {
                     ok = false;
                     continue;
                 };
-                if let Some(key_op) = self.check_expr(key_id, Some(key_ty)) {
-                    if !self
-                        .arena
-                        .assignable(key_op, key_ty, int_bits)
-                        .unwrap_or(false)
-                    {
-                        ok = false;
-                    } else {
-                        self.update_expr_type(key_id, key_ty, int_bits);
-                    }
-                    if let Some(Constant::Int(iv)) = key_op.value
-                        && !seen_int_keys.insert(iv)
-                    {
-                        ok = false;
-                    }
-                } else {
-                    ok = false;
-                }
-                if let Some(val_op) = self.check_expr(val_id, Some(elem_ty)) {
-                    if !self
-                        .arena
-                        .assignable(val_op, elem_ty, int_bits)
-                        .unwrap_or(false)
-                    {
-                        ok = false;
-                    } else {
-                        self.update_expr_type(val_id, elem_ty, int_bits);
-                    }
-                } else {
-                    ok = false;
-                }
-            }
-        } else {
-            let array_len = if self.arena.is_array(target_ty) == Some(true) {
-                self.arena
-                    .builtin_length(
-                        Operand {
-                            mode: Mode::Value,
-                            ty: target_ty,
-                            value: None,
-                        },
-                        false,
-                        false,
-                        int_bits,
-                    )
-                    .and_then(|op| match op.value {
-                        Some(Constant::Int(v)) if v >= 0 => u64::try_from(v).ok(),
-                        _ => None,
-                    })
-            } else {
-                None
-            };
-            let mut next_idx: u64 = 0;
-            let mut seen_indices = BTreeSet::new();
-            for &el_id in elements {
-                self.arena.reset_steps();
-                let (key_opt, val_id) = match self.body.expression(el_id).map(|e| &e.kind) {
-                    Some(ExprKind::KeyValue { key, value }) => (Some(*key), *value),
-                    _ => (None, el_id),
-                };
-                if let Some(key_id) = key_opt {
-                    if let Some(key_op) = self.check_expr(key_id, None) {
-                        match self.arena.index_value(key_op, int_bits) {
-                            Some(Some(idx_val)) => {
-                                if !seen_indices.insert(idx_val) {
-                                    ok = false;
-                                }
-                                if array_len.is_some_and(|len| idx_val >= len) {
-                                    ok = false;
-                                }
-                                next_idx = idx_val + 1;
-                            }
-                            _ => ok = false,
+                match self.check_assignable_expr(key_id, key_ty, int_bits, true) {
+                    Some(key_op) => {
+                        if let Some(Constant::Int(iv)) = key_op.value
+                            && !seen_int_keys.insert(iv)
+                        {
+                            ok = false;
                         }
-                    } else {
-                        ok = false;
                     }
-                } else {
-                    if !seen_indices.insert(next_idx) {
-                        ok = false;
-                    }
-                    if array_len.is_some_and(|len| next_idx >= len) {
-                        ok = false;
-                    }
-                    next_idx += 1;
+                    None => ok = false,
                 }
-                if let Some(val_op) = self.check_expr(val_id, Some(elem_ty)) {
-                    if !self
-                        .arena
-                        .assignable(val_op, elem_ty, int_bits)
-                        .unwrap_or(false)
-                    {
-                        ok = false;
-                    } else {
-                        self.update_expr_type(val_id, elem_ty, int_bits);
-                    }
-                } else {
+                if self
+                    .check_assignable_expr(val_id, elem_ty, int_bits, true)
+                    .is_none()
+                {
                     ok = false;
                 }
             }
-        }
+            ok
+        } else {
+            let array_len = (self.arena.is_array(target_ty) == Some(true))
+                .then(|| {
+                    self.arena
+                        .builtin_length(
+                            Operand {
+                                mode: Mode::Value,
+                                ty: target_ty,
+                                value: None,
+                            },
+                            false,
+                            false,
+                            int_bits,
+                        )
+                        .and_then(|op| match op.value {
+                            Some(Constant::Int(v)) if v >= 0 => u64::try_from(v).ok(),
+                            _ => None,
+                        })
+                })
+                .flatten();
+            self.check_indexed_elements(elem_ty, elements, array_len, true, int_bits)
+                .is_some()
+        };
 
         if !ok {
             return ExprOutcome::invalid();

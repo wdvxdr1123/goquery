@@ -342,24 +342,13 @@ fn struct_children(
         let details = type_details(source, map, &annotation, budget, depth + 1)?;
         if first.embedded {
             let written = span.start + first.name.start..span.start + first.name.end;
-            match embedded_ident(source, &annotation) {
-                Some((name, selection)) => children.push(DocumentSymbol {
-                    name,
-                    kind: DocumentSymbolKind::Field,
-                    detail: details.detail,
-                    range: source_range(map, &annotation)?,
-                    selection: source_range(map, &selection)?,
-                    children: details.children,
-                }),
-                None => children.push(DocumentSymbol {
-                    name: details.detail,
-                    kind: DocumentSymbolKind::Field,
-                    detail: String::new(),
-                    range: source_range(map, &annotation)?,
-                    selection: source_range(map, &written)?,
-                    children: details.children,
-                }),
-            }
+            children.push(embedded_field_symbol(
+                source,
+                map,
+                &annotation,
+                &written,
+                details,
+            )?);
         } else {
             let type_end = first
                 .tag
@@ -415,27 +404,37 @@ fn interface_children(
             });
         } else {
             let details = type_details(source, map, &annotation, budget, depth + 1)?;
-            match embedded_ident(source, &annotation) {
-                Some((name, selection)) => children.push(DocumentSymbol {
-                    name,
-                    kind: DocumentSymbolKind::Field,
-                    detail: details.detail,
-                    range: source_range(map, &annotation)?,
-                    selection: source_range(map, &selection)?,
-                    children: details.children,
-                }),
-                None => children.push(DocumentSymbol {
-                    name: details.detail,
-                    kind: DocumentSymbolKind::Field,
-                    detail: String::new(),
-                    range: source_range(map, &annotation)?,
-                    selection: source_range(map, &annotation)?,
-                    children: details.children,
-                }),
-            }
+            children.push(embedded_field_symbol(
+                source,
+                map,
+                &annotation,
+                &annotation,
+                details,
+            )?);
         }
     }
     Some(children)
+}
+
+fn embedded_field_symbol(
+    source: &str,
+    map: &SourceMap<'_>,
+    annotation: &Range<usize>,
+    fallback_selection: &Range<usize>,
+    details: Details,
+) -> Option<DocumentSymbol> {
+    let (name, detail, selection) = match embedded_ident(source, annotation) {
+        Some((name, selection)) => (name, details.detail, selection),
+        None => (details.detail, String::new(), fallback_selection.clone()),
+    };
+    Some(DocumentSymbol {
+        name,
+        kind: DocumentSymbolKind::Field,
+        detail,
+        range: source_range(map, annotation)?,
+        selection: source_range(map, &selection)?,
+        children: details.children,
+    })
 }
 
 fn source_range(map: &SourceMap<'_>, span: &Range<usize>) -> Option<SourceRange> {

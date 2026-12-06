@@ -200,30 +200,11 @@ impl SyntaxIndex {
         // Distinct AST nodes of one kind never share a bracket span, so drop
         // exact duplicates while keeping cross-kind coincidences (gopls keeps
         // those, e.g. a single-argument call and its raw-string argument).
-        index.groups.sort_by_key(|group| {
-            (
-                group.open.start,
-                group.close.end,
-                fold_group_rank(group.kind),
-            )
+        sort_and_dedup(&mut index.groups, |g| {
+            (g.open.start, g.close.end, g.kind as u8)
         });
-        index.groups.dedup_by_key(|group| {
-            (
-                group.open.start,
-                group.close.end,
-                fold_group_rank(group.kind),
-            )
-        });
-        index
-            .nodes
-            .sort_by_key(|node| (node.open, node.close, fold_node_rank(node.kind)));
-        index
-            .nodes
-            .dedup_by_key(|node| (node.open, node.close, fold_node_rank(node.kind)));
-        index.raw_strings.sort_by_key(|span| (span.start, span.end));
-        index
-            .raw_strings
-            .dedup_by_key(|span| (span.start, span.end));
+        sort_and_dedup(&mut index.nodes, |n| (n.open, n.close, n.kind as u8));
+        sort_and_dedup(&mut index.raw_strings, |s| (s.start, s.end));
         Some(index)
     }
 
@@ -325,67 +306,52 @@ impl Scan<'_, '_> {
         let mut braces = 0usize;
         while index < self.tokens.len() {
             match self.tokens[index].kind {
-                TokenKind::LBrace => {
-                    braces += 1;
-                    index += 1;
-                    continue;
-                }
-                TokenKind::RBrace => {
-                    braces = braces.saturating_sub(1);
-                    index += 1;
-                    continue;
+                TokenKind::LBrace => braces += 1,
+                TokenKind::RBrace => braces = braces.saturating_sub(1),
+                keyword @ (TokenKind::Import
+                | TokenKind::Const
+                | TokenKind::Var
+                | TokenKind::Type) => {
+                    if self.kind_at(index + 1) == TokenKind::LParen
+                        && let Some((open, close)) = self.group(index + 1)
+                        && !self.exhausted()
+                    {
+                        let kind = if keyword == TokenKind::Import {
+                            FoldGroupKind::Imports
+                        } else {
+                            FoldGroupKind::Decl
+                        };
+                        self.index.groups.push(FoldGroup { open, close, kind });
+                    }
+                    // Keep scanning inside groups: spec initializers may contain
+                    // function literals with local declaration groups, and grouped
+                    // type specs still need parameter lists and array lengths.
+                    if keyword == TokenKind::Import {
+                        self.import_specs(index);
+                    } else if keyword == TokenKind::Type {
+                        self.type_declaration(index, braces == 0);
+                    }
                 }
                 _ => {}
             }
-            match self.tokens[index].kind {
-                TokenKind::Import | TokenKind::Const | TokenKind::Var | TokenKind::Type => {
-                    let keyword = self.tokens[index].kind;
-                    let next = index + 1;
-                    if self.kind_at(next) == TokenKind::LParen {
-                        if let Some((open, close)) = self.group(next) {
-                            let kind = if keyword == TokenKind::Import {
-                                FoldGroupKind::Imports
-                            } else {
-                                FoldGroupKind::Decl
-                            };
-                            if !self.exhausted() {
-                                self.index.groups.push(FoldGroup { open, close, kind });
-                            }
-                        }
-                        if keyword == TokenKind::Import {
-                            self.import_specs(index);
-                        } else if keyword == TokenKind::Type {
-                            self.type_declaration(index, braces == 0);
-                        }
-                        // Keep scanning inside the group: spec initializers may
-                        // contain function literals with their own local
-                        // declaration groups, and grouped type specs still need
-                        // their parameter lists and array lengths.
-                        index += 1;
-                        continue;
-                    }
-                    if keyword == TokenKind::Import {
-                        self.import_specs(index);
-                    }
-                    if keyword == TokenKind::Type {
-                        self.type_declaration(index, braces == 0);
-                    }
-                    index += 1;
-                }
-                _ => index += 1,
-            }
+            index += 1;
+        }
+    }
+
+    fn declaration_body_range(&self, keyword: usize) -> (usize, usize) {
+        if self.kind_at(keyword + 1) == TokenKind::LParen {
+            (
+                keyword + 2,
+                self.partner_of(keyword + 1).unwrap_or(self.tokens.len()),
+            )
+        } else {
+            (keyword + 1, self.declaration_end(keyword))
         }
     }
 
     /// Record the import specifications of one `import` declaration.
     fn import_specs(&mut self, keyword: usize) {
-        let grouped = self.kind_at(keyword + 1) == TokenKind::LParen;
-        let end = if grouped {
-            self.partner_of(keyword + 1).unwrap_or(self.tokens.len())
-        } else {
-            self.declaration_end(keyword)
-        };
-        let mut index = if grouped { keyword + 2 } else { keyword + 1 };
+        let (mut index, end) = self.declaration_body_range(keyword);
         while index < end {
             if self.kind_at(index) == TokenKind::Semicolon {
                 index += 1;
@@ -426,14 +392,7 @@ impl Scan<'_, '_> {
     /// Type-parameter groups and array-length expressions of one `type`
     /// declaration (or grouped declaration spec starting at `keyword`).
     fn type_declaration(&mut self, keyword: usize, package_level: bool) {
-        let grouped = self.kind_at(keyword + 1) == TokenKind::LParen;
-        let (content_start, content_end) = if grouped {
-            let open = keyword + 1;
-            (open + 1, self.partner_of(open).unwrap_or(self.tokens.len()))
-        } else {
-            (keyword + 1, self.declaration_end(keyword))
-        };
-        let mut index = content_start;
+        let (mut index, content_end) = self.declaration_body_range(keyword);
         while index < content_end && self.kind_at(index) != TokenKind::RBrace {
             if self.kind_at(index) == TokenKind::Semicolon {
                 index += 1;
@@ -691,13 +650,7 @@ impl Scan<'_, '_> {
     /// Parse the value list of one `var`/`const` declaration; returns the token
     /// index after it.
     fn initializer_values(&mut self, keyword: usize) -> usize {
-        let grouped = self.kind_at(keyword + 1) == TokenKind::LParen;
-        let content_end = if grouped {
-            self.partner_of(keyword + 1).unwrap_or(self.tokens.len())
-        } else {
-            self.declaration_end(keyword)
-        };
-        let mut index = if grouped { keyword + 2 } else { keyword + 1 };
+        let (mut index, content_end) = self.declaration_body_range(keyword);
         while index < content_end {
             if self.kind_at(index) == TokenKind::Semicolon {
                 index += 1;
@@ -927,22 +880,9 @@ fn comment_text_span(text: &str, start: usize) -> Range<usize> {
     start..start + kept
 }
 
-fn fold_group_rank(kind: FoldGroupKind) -> u8 {
-    match kind {
-        FoldGroupKind::FieldList => 0,
-        FoldGroupKind::Decl => 1,
-        FoldGroupKind::Imports => 2,
-    }
-}
-
-fn fold_node_rank(kind: FoldNodeKind) -> u8 {
-    match kind {
-        FoldNodeKind::Block => 0,
-        FoldNodeKind::Composite => 1,
-        FoldNodeKind::Call => 2,
-        FoldNodeKind::Case => 3,
-        FoldNodeKind::Comm => 4,
-    }
+fn sort_and_dedup<T, K: Ord>(items: &mut Vec<T>, mut key: impl FnMut(&T) -> K) {
+    items.sort_by_key(&mut key);
+    items.dedup_by_key(|item| key(item));
 }
 
 fn bracket_partners(tokens: &[Token]) -> Vec<u32> {
@@ -996,28 +936,7 @@ fn comment_groups(
         }
         // A comment that starts on the line of the preceding token is a line
         // comment: it only groups with comments on the same line.
-        if same_line.get(index).copied().unwrap_or(false) {
-            let line_start = start_line;
-            let mut group = CommentSpan {
-                group: comment.clone(),
-                first: comment.clone(),
-            };
-            previous_end_line = advance_lines(bytes, &mut cursor, &mut line, comment.end);
-            index += 1;
-            while index < comments.len() && !separated.get(index).copied().unwrap_or(true) {
-                let next = &comments[index];
-                let next_line = advance_lines(bytes, &mut cursor, &mut line, next.start);
-                if next_line != line_start {
-                    break;
-                }
-                group.group.end = next.end;
-                previous_end_line = advance_lines(bytes, &mut cursor, &mut line, next.end);
-                index += 1;
-            }
-            groups.push(group);
-            joinable = false;
-            continue;
-        }
+        let is_same_line = same_line.get(index).copied().unwrap_or(false);
         let mut group = CommentSpan {
             group: comment.clone(),
             first: comment.clone(),
@@ -1027,7 +946,11 @@ fn comment_groups(
         while index < comments.len() && !separated.get(index).copied().unwrap_or(true) {
             let next = &comments[index];
             let next_line = advance_lines(bytes, &mut cursor, &mut line, next.start);
-            if next_line > previous_end_line + 1 {
+            if if is_same_line {
+                next_line != start_line
+            } else {
+                next_line > previous_end_line + 1
+            } {
                 break;
             }
             group.group.end = next.end;
@@ -1035,7 +958,7 @@ fn comment_groups(
             index += 1;
         }
         groups.push(group);
-        joinable = true;
+        joinable = !is_same_line;
     }
     groups
 }

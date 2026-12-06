@@ -38,10 +38,12 @@ pub use parser::parse_type_prefix;
 pub(crate) use parser::stub_with_identifiers;
 pub use parser::validate_file;
 pub use parser::{DeclSpecKind, parse_block, parse_decl_spec, parse_declaration};
+pub(crate) use parser::{
+    ImportSpec, qualified_prefixes, validate_file_with_imports, visit_import_spans,
+};
 pub use parser::{aggregate_members, aggregate_offset, type_parameter_end};
 pub use parser::{parse_expression, stub};
 pub use parser::{
     parse_literal_signature, parse_method_signature, parse_signature, parse_type_parameters,
 };
-pub(crate) use parser::{qualified_prefixes, validate_file_with_imports, visit_import_spans};
 pub use token::{Token, TokenKind};

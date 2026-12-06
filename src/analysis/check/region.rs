@@ -413,10 +413,11 @@ fn lookup_exact<T>(entries: &[([u32; 2], T)], span: [u32; 2]) -> Option<&T> {
     Some(&entries[index].1)
 }
 
-fn smallest_containing<T>(
+fn find_containing<T>(
     entries: &[([u32; 2], T)],
     bounds: SpanBounds,
     offset: u32,
+    prefer_earlier: bool,
 ) -> Option<([u32; 2], &T)> {
     if entries.is_empty() || offset > bounds.max_end {
         return None;
@@ -430,18 +431,36 @@ fn smallest_containing<T>(
             break;
         }
         if let Some((_, best_len)) = best
-            && dist >= best_len
+            && if prefer_earlier {
+                dist > best_len
+            } else {
+                dist >= best_len
+            }
         {
             break;
         }
         if offset <= span[1] {
             let len = span[1] - span[0];
-            if best.is_none_or(|(_, best_len)| len < best_len) {
+            if best.is_none_or(|(_, best_len)| {
+                if prefer_earlier {
+                    len <= best_len
+                } else {
+                    len < best_len
+                }
+            }) {
                 best = Some((index, len));
             }
         }
     }
     best.map(|(index, _)| (entries[index].0, &entries[index].1))
+}
+
+fn smallest_containing<T>(
+    entries: &[([u32; 2], T)],
+    bounds: SpanBounds,
+    offset: u32,
+) -> Option<([u32; 2], &T)> {
+    find_containing(entries, bounds, offset, false)
 }
 
 fn record_context(
@@ -472,30 +491,7 @@ fn exact_or_smallest_token<T>(
     bounds: SpanBounds,
     offset: u32,
 ) -> Option<([u32; 2], &T)> {
-    if entries.is_empty() || offset > bounds.max_end {
-        return None;
-    }
-    let limit = entries.partition_point(|(span, _)| span[0] <= offset);
-    let mut best: Option<(usize, u32)> = None;
-    for index in (0..limit).rev() {
-        let span = entries[index].0;
-        let dist = offset - span[0];
-        if dist > bounds.max_len {
-            break;
-        }
-        if let Some((_, best_len)) = best
-            && dist > best_len
-        {
-            break;
-        }
-        if offset <= span[1] {
-            let len = span[1] - span[0];
-            if best.is_none_or(|(_, best_len)| len <= best_len) {
-                best = Some((index, len));
-            }
-        }
-    }
-    best.map(|(index, _)| (entries[index].0, &entries[index].1))
+    find_containing(entries, bounds, offset, true)
 }
 
 #[cfg(test)]
@@ -507,31 +503,22 @@ mod tests {
     use crate::analysis::engine::scope::tree::ScopeTree;
     use crate::analysis::engine::types::{BasicKind, Mode, Operand, TypeId};
 
-    fn naive_smallest_containing<T>(
+    fn naive_find<T>(
         entries: &[([u32; 2], T)],
         offset: u32,
+        prefer_later: bool,
     ) -> Option<([u32; 2], &T)> {
         let mut best: Option<(usize, u32)> = None;
         for (index, (span, _)) in entries.iter().enumerate() {
             if span[0] <= offset && offset <= span[1] {
                 let len = span[1].saturating_sub(span[0]);
-                if best.is_none_or(|(_, best_len)| len <= best_len) {
-                    best = Some((index, len));
-                }
-            }
-        }
-        best.map(|(index, _)| (entries[index].0, &entries[index].1))
-    }
-
-    fn naive_exact_or_smallest<T>(
-        entries: &[([u32; 2], T)],
-        offset: u32,
-    ) -> Option<([u32; 2], &T)> {
-        let mut best: Option<(usize, u32)> = None;
-        for (index, (span, _)) in entries.iter().enumerate() {
-            if span[0] <= offset && offset <= span[1] {
-                let len = span[1].saturating_sub(span[0]);
-                if best.is_none_or(|(_, best_len)| len < best_len) {
+                if best.is_none_or(|(_, best_len)| {
+                    if prefer_later {
+                        len <= best_len
+                    } else {
+                        len < best_len
+                    }
+                }) {
                     best = Some((index, len));
                 }
             }
@@ -600,14 +587,14 @@ mod tests {
 
         // Exhaustively verify every offset including misses before, inside gaps, and beyond max_end.
         for offset in 0..=1050 {
-            let expected_sc = naive_smallest_containing(&entries, offset).map(|(s, &v)| (s, v));
+            let expected_sc = naive_find(&entries, offset, true).map(|(s, &v)| (s, v));
             let actual_sc = smallest_containing(&entries, bounds, offset).map(|(s, &v)| (s, v));
             assert_eq!(
                 actual_sc, expected_sc,
                 "smallest_containing mismatch at {offset}"
             );
 
-            let expected_tok = naive_exact_or_smallest(&entries, offset).map(|(s, &v)| (s, v));
+            let expected_tok = naive_find(&entries, offset, false).map(|(s, &v)| (s, v));
             let actual_tok =
                 exact_or_smallest_token(&entries, bounds, offset).map(|(s, &v)| (s, v));
             assert_eq!(
