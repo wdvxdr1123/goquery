@@ -283,7 +283,7 @@ impl Workspace {
                 };
                 remaining_files -= 1;
                 pending.extend(&stub.imports);
-                self.files.insert(path.clone(), stub);
+                self.files.insert(path.clone(), std::sync::Arc::new(stub));
                 self.detached.insert(path);
             }
         }

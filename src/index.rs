@@ -115,7 +115,7 @@ impl IndexedSymbol {
 
 /// Cheap disk identity for the poller: modification time (Unix nanoseconds)
 /// and length. `None` modification time falls back to comparing the length.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct DiskStamp {
     pub(crate) modified: Option<NonZeroU64>,
     pub(crate) len: u64,

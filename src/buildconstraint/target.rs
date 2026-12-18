@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 /// Explicit target context. Compiler/release/cgo/custom tags are supplied by the
 /// caller rather than inferred from the machine running the parser.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     goos: String,
     goarch: String,

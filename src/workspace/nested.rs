@@ -214,7 +214,7 @@ impl Workspace {
                     .iter()
                     .map(|import| import.path.as_str().to_owned()),
             );
-            self.files.insert(path.clone(), stub);
+            self.files.insert(path.clone(), std::sync::Arc::new(stub));
             // Additional-view files never participate in main-view scans.
             self.detached.insert(path.clone());
             self.nested_files.insert(path);

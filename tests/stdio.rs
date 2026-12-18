@@ -12,6 +12,8 @@ mod harness;
 mod negative_syntax_differential;
 #[path = "stdio/recovered_structure_differential.rs"]
 mod recovered_structure_differential;
+#[path = "stdio/remote.rs"]
+mod remote;
 #[path = "stdio/sema_e2e.rs"]
 mod sema_e2e;
 #[path = "stdio/watched.rs"]
@@ -40,4 +42,12 @@ fn go_source_package_corpus() {
 #[test]
 fn watched_file_changes_refresh_cross_package_state() {
     watched::run_all();
+}
+
+/// Multi-process shared daemon mode (`-remote=auto`, `serve -listen=...`,
+/// `remote shutdown`): concurrent clients share one daemon while isolating
+/// unsaved overlays and per-client build environments, and idle daemons exit.
+#[test]
+fn remote_shared_daemon_multi_client_lifecycle() {
+    remote::run_all();
 }

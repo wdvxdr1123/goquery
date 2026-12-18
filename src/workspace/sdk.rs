@@ -1,6 +1,7 @@
 //! SDK discovery and import-driven, declaration-only standard-library loading.
 use super::Workspace;
 use super::goenv::GoEnv;
+use super::shared::SessionEnv;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -11,7 +12,11 @@ use walkdir::WalkDir;
 /// `initializationOptions.goroot` (explicit, including `""` to disable), the
 /// toolchain's `go env GOROOT`, the `GOROOT` environment variable and finally the
 /// installation layout of `go` on `PATH`.
-pub(super) fn discover(options: &Value, go_env: &GoEnv) -> Result<Option<PathBuf>, String> {
+pub(super) fn discover(
+    options: &Value,
+    go_env: &GoEnv,
+    env: &SessionEnv,
+) -> Result<Option<PathBuf>, String> {
     if let Some(value) = options.get("goroot").filter(|value| !value.is_null()) {
         let value = value.as_str().ok_or("goroot must be a string")?;
         if value.is_empty() {
@@ -23,10 +28,8 @@ pub(super) fn discover(options: &Value, go_env: &GoEnv) -> Result<Option<PathBuf
     }
     let candidates = [
         go_env.goroot.clone(),
-        std::env::var_os("GOROOT")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
-        installation_on_path(),
+        env.goroot.clone(),
+        env.go_installation_on_path(),
     ];
     Ok(candidates
         .into_iter()
@@ -38,18 +41,6 @@ pub(super) fn discover(options: &Value, go_env: &GoEnv) -> Result<Option<PathBuf
 fn source_root(root: &Path) -> Option<PathBuf> {
     let source = root.join("src");
     (root.is_absolute() && source.join("builtin/builtin.go").is_file()).then_some(source)
-}
-
-/// The Go installation containing the `go` executable on `PATH`.
-fn installation_on_path() -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths).find_map(|directory| {
-        let binary = directory.join(if cfg!(windows) { "go.exe" } else { "go" });
-        binary
-            .is_file()
-            .then(|| directory.parent().map(Path::to_path_buf))
-            .flatten()
-    })
 }
 
 fn package_path(root: &Path, import: &str) -> Option<PathBuf> {
@@ -137,6 +128,7 @@ impl Workspace {
         {
             self.sdk_cmd_vendor = vendor_packages(&root.join("cmd/vendor"));
         }
+        self.refresh_sdk_vendor_digest();
     }
 
     pub(super) fn sdk_owner(&self, file: &Path) -> Option<&str> {

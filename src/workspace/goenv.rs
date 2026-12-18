@@ -5,6 +5,7 @@
 //! The probe is best-effort and never fails initialization. A missing, failing
 //! or slow `go` binary yields no defaults, and callers fall back to the process
 //! environment and the installed layout.
+use super::shared::{SessionEnv, SharedCache};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -20,25 +21,36 @@ const MAX_STDERR_BYTES: usize = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Defaults reported by the one `go env` invocation of an initialization.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct GoEnv {
     pub(super) goroot: Option<PathBuf>,
     pub(super) gomodcache: Option<PathBuf>,
 }
 
-/// Queries `GOROOT` and `GOMODCACHE` from the `go` binary on `PATH`.
+/// Queries `GOROOT` and `GOMODCACHE` from the `go` binary on the session's
+/// `PATH`.
 ///
-/// The result is used only by the current initialization; nothing is cached
-/// across requests, so changing the environment or toolchain takes effect on the
-/// next initialization.
-pub(super) fn probe() -> GoEnv {
-    read_environment()
+/// In standalone mode nothing is cached across initializations; in shared
+/// daemon mode results are cached by the session's toolchain environment so
+/// multiple windows share one probe.
+pub(super) fn probe(env: &SessionEnv, shared: Option<&SharedCache>) -> GoEnv {
+    let key = shared.map(|_| env.go_env_key());
+    if let (Some(shared), Some(key)) = (shared, key.as_ref())
+        && let Some(cached) = shared.get_go_env(key)
+    {
+        return cached;
+    }
+    let result = read_environment(env)
         .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output).ok())
         .map(|value| GoEnv {
             goroot: path(&value, "GOROOT"),
             gomodcache: path(&value, "GOMODCACHE"),
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let (Some(shared), Some(key)) = (shared, key) {
+        shared.insert_go_env(key, result.clone());
+    }
+    result
 }
 
 fn path(value: &serde_json::Value, key: &str) -> Option<PathBuf> {
@@ -55,16 +67,34 @@ fn path(value: &serde_json::Value, key: &str) -> Option<PathBuf> {
 /// toolchain, and `GOWORK=off` keeps an unrelated or broken workspace file from
 /// affecting the defaults. Both pipes are drained on a helper thread so a stuck
 /// child cannot block initialization past the deadline.
-fn read_environment() -> Option<Vec<u8>> {
-    let mut child = Command::new("go")
+fn read_environment(env: &SessionEnv) -> Option<Vec<u8>> {
+    let names: &[&str] = if cfg!(windows) {
+        &["go.exe", "go"]
+    } else {
+        &["go"]
+    };
+    let program = env
+        .find_executable(names)
+        .unwrap_or_else(|| PathBuf::from("go"));
+    let mut command = Command::new(program);
+    command
         .args(["env", "-json", "GOROOT", "GOMODCACHE"])
         .env("GOTOOLCHAIN", "local")
         .env("GOWORK", "off")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    apply_env(&mut command, "PATH", env.path.as_deref());
+    apply_path_env(&mut command, "GOROOT", env.goroot.as_deref());
+    apply_path_env(&mut command, "GOMODCACHE", env.gomodcache.as_deref());
+    apply_env(&mut command, "GOPATH", env.gopath.as_deref());
+    apply_path_env(&mut command, "GOENV", env.goenv.as_deref());
+    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    apply_path_env(&mut command, home_key, env.home.as_deref());
+    if let Some(cwd) = env.cwd.as_deref().filter(|path| path.is_dir()) {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (sender, receiver) = mpsc::channel();
@@ -113,4 +143,20 @@ fn wait(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus
 fn stop(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn apply_env(command: &mut Command, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        command.env(key, value);
+    } else {
+        command.env_remove(key);
+    }
+}
+
+fn apply_path_env(command: &mut Command, key: &str, value: Option<&std::path::Path>) {
+    if let Some(value) = value {
+        command.env(key, value);
+    } else {
+        command.env_remove(key);
+    }
 }

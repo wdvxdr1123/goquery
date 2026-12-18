@@ -18,9 +18,19 @@ Build a compact Rust Go language server with a ccls-like feature scope and gopls
 as the semantic reference, for editors and AI-assisted development.
 
 - The server is a library (`src/lib.rs`) plus a thin stdio binary
-  (`src/main.rs` → `goquery::run`). A current-thread Tokio runtime handles
-  tower-lsp I/O, and one background thread owns the workspace and executes
-  ordered jobs. Bounded read-ahead admits cancellation during computation.
+  (`src/main.rs` → `goquery::run`). By default a current-thread Tokio runtime
+  handles tower-lsp I/O over stdio, and one background thread owns the workspace
+  and executes ordered jobs. Bounded read-ahead admits cancellation during
+  computation. Optional multi-process shared daemon mode (`-remote=auto`,
+  `-remote=<addr>`, `serve -listen=<addr> [-listen.timeout=<dur>]`,
+  `remote shutdown`) pairs thin stdio forwarders with one user+binary-scoped
+  daemon over local IPC (Windows Named Pipe, Unix Domain Socket, or explicit
+  TCP). Each connection sends one bounded 64 KiB JSON handshake carrying the
+  client's `SessionEnv` snapshot before entering `tower-lsp`, keeping per-session
+  workers, overlays, file watches, and build environments isolated while sharing
+  immutable disk-backed `Arc<IndexedFile>` stubs via weak references (65,536
+  entries max) and `go env` probes (16 entries max), with at most 64 concurrent
+  sessions and automatic idle exit (`-remote.listen.timeout`, default 60 s).
 - goquery indexes source directly and answers semantic requests without launching
   `go` or `gopls`. The only Go invocations are one bounded `go env` probe during
   initialization (SDK/module-cache defaults) and `gofmt` for formatting. Both may

@@ -1,6 +1,7 @@
 //! One FIFO worker owns the workspace, including indexing and diagnostics.
-use crate::workspace::Workspace;
+use crate::workspace::{SessionEnv, SharedCache, Workspace};
 use std::io;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tower_lsp::jsonrpc::{Error, Result};
 
@@ -10,12 +11,12 @@ type Job = Box<dyn FnOnce(&mut Workspace) + Send>;
 pub(super) struct Worker(mpsc::Sender<Job>);
 
 impl Worker {
-    pub(super) fn start() -> io::Result<Self> {
+    pub(super) fn start(env: SessionEnv, shared: Option<Arc<SharedCache>>) -> io::Result<Self> {
         let (sender, mut receiver) = mpsc::channel::<Job>(1);
         std::thread::Builder::new()
             .name("goquery-workspace".into())
             .spawn(move || {
-                let mut workspace = Workspace::default();
+                let mut workspace = Workspace::with_session(env, shared);
                 while let Some(job) = receiver.blocking_recv() {
                     job(&mut workspace);
                 }

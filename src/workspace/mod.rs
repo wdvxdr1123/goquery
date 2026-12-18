@@ -13,12 +13,14 @@ mod modules;
 mod nested;
 mod packages;
 mod sdk;
+mod shared;
 mod source;
 mod state;
 mod views;
 pub(crate) use events::WorkspaceEvent;
 pub(crate) use location::{path, uri};
 pub(crate) use packages::production_file;
+pub(crate) use shared::{SessionEnv, SharedCache};
 pub(crate) use state::Workspace;
 pub(crate) use views::BuildView;
 

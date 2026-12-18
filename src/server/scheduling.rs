@@ -209,6 +209,7 @@ impl<S> ProtocolExtensions<S> {
         inner: S,
         status: Arc<ProcessStatus>,
         diagnostics: Arc<DiagnosticCancel>,
+        trace: bool,
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -216,7 +217,7 @@ impl<S> ProtocolExtensions<S> {
             admission: Arc::new(Admission::default()),
             pending: Vec::new(),
             diagnostics,
-            trace: std::env::var_os("GOQUERY_TRACE_LSP").is_some(),
+            trace,
         }
     }
 }

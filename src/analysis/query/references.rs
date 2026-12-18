@@ -145,6 +145,7 @@ impl<'a, View> Context<'a, View> {
             .files
             .iter()
             .filter(|(file, stub)| is_same_package(file, stub, target_file, target_package))
+            .map(|(file, stub)| (file, stub.as_ref()))
             .collect()
     }
 

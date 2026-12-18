@@ -5,15 +5,17 @@ use super::transport::ProcessStatus;
 use super::worker::Worker;
 use crate::features::{self, CallDirection, DocumentQuery, Query, TypeDirection};
 use crate::workspace::{Workspace, WorkspaceEvent};
+use futures::future::{Either, select};
 use futures::lock::Mutex as AsyncMutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use tower_lsp::LanguageServer;
 use tower_lsp::jsonrpc::{Error, ErrorCode, Result};
@@ -43,6 +45,9 @@ pub(super) struct Backend {
     /// Whether `workspace/didChangeWatchedFiles` was registered successfully.
     /// Serialize background registration and folder-change re-registration.
     watched_files_registered: Arc<AsyncMutex<bool>>,
+    /// Session shutdown signal so per-session background tasks stop immediately
+    /// when a daemon client disconnects, releasing the workspace worker thread.
+    shutdown: watch::Receiver<bool>,
 }
 
 type DiagnosticUpdate = (url::Url, Vec<lsp::Diagnostic>, Option<i32>);
@@ -169,18 +174,21 @@ impl Backend {
         status: Arc<ProcessStatus>,
         worker: Worker,
         diagnostics: Arc<DiagnosticCancel>,
+        diagnostics_enabled: bool,
+        shutdown: watch::Receiver<bool>,
     ) -> Self {
         Self {
             client,
             workspace: worker,
             status,
             diagnostics,
-            diagnostics_enabled: std::env::var_os("GOQUERY_DISABLE_DIAG").is_none(),
+            diagnostics_enabled,
             dependency_diagnostic_slots: Arc::new(Semaphore::new(
                 MAX_PENDING_DEPENDENCY_DIAGNOSTICS,
             )),
             last_query_finished: Arc::new(Mutex::new(Instant::now())),
             watched_files_registered: Arc::new(AsyncMutex::new(false)),
+            shutdown,
         }
     }
 
@@ -204,23 +212,56 @@ impl Backend {
         let client = self.client.clone();
         let diagnostics_enabled = self.diagnostics_enabled;
         let diagnostics = self.diagnostics.clone();
+        let mut shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             loop {
-                signal.notified().await;
+                if *shutdown.borrow() {
+                    break;
+                }
+                let woken = {
+                    match select(pin!(shutdown.changed()), pin!(signal.notified())).await {
+                        Either::Left((changed, _)) => Err(changed),
+                        Either::Right(((), _)) => Ok(()),
+                    }
+                };
+                if let Err(changed) = woken {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
                 // Sliding quiet debounce per event burst, capped so continuous
                 // churn cannot starve updates; idle workspaces have no timer.
                 let max_deadline = Instant::now() + WATCH_DEBOUNCE_MAX;
                 loop {
                     let quiet_deadline = (Instant::now() + WATCH_DEBOUNCE_QUIET).min(max_deadline);
-                    if tokio::time::timeout_at(quiet_deadline, signal.notified())
+                    let wait = {
+                        match select(
+                            pin!(shutdown.changed()),
+                            pin!(tokio::time::timeout_at(quiet_deadline, signal.notified())),
+                        )
                         .await
-                        .is_err()
-                    {
-                        break;
+                        {
+                            Either::Left((changed, _)) => Err(changed),
+                            Either::Right((res, _)) => Ok(res),
+                        }
+                    };
+                    match wait {
+                        Err(changed) => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                return;
+                            }
+                            continue;
+                        }
+                        Ok(res) => {
+                            if res.is_err() || Instant::now() >= max_deadline {
+                                break;
+                            }
+                        }
                     }
-                    if Instant::now() >= max_deadline {
-                        break;
-                    }
+                }
+                if *shutdown.borrow() {
+                    break;
                 }
                 let applied = workspace
                     .run(move |workspace| {
@@ -268,7 +309,7 @@ impl Backend {
                 // and newer edits abort stale work between regions.
                 let epoch = diagnostics.bump_global();
                 for file in affected {
-                    if diagnostics.is_superseded(None, epoch) {
+                    if *shutdown.borrow() || diagnostics.is_superseded(None, epoch) {
                         break;
                     }
                     let diagnostics = diagnostics.clone();
@@ -490,11 +531,31 @@ impl Backend {
             let client = self.client.clone();
             let last_query_finished = Arc::clone(&self.last_query_finished);
             let diagnostics = self.diagnostics.clone();
+            let mut shutdown = self.shutdown.clone();
             tokio::spawn(async move {
                 let _slot = slot;
                 let mut deadline = Instant::now() + DEPENDENCY_OPEN_DIAGNOSTIC_DELAY;
                 let updates = loop {
-                    tokio::time::sleep_until(deadline).await;
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    let woken = {
+                        match select(
+                            pin!(shutdown.changed()),
+                            pin!(tokio::time::sleep_until(deadline)),
+                        )
+                        .await
+                        {
+                            Either::Left((changed, _)) => Err(changed),
+                            Either::Right(((), _)) => Ok(()),
+                        }
+                    };
+                    if let Err(changed) = woken {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
                     if diagnostics.is_superseded(Some(&file), epoch) {
                         return;
                     }

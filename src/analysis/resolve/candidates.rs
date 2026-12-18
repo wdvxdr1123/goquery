@@ -61,6 +61,7 @@ pub(super) fn reference_candidates<'a>(
                                     .any(|candidate| candidate.path == *import)
                         }))
             })
+            .map(|(path, stub)| (path, stub.as_ref()))
             .collect();
     }
 
@@ -84,6 +85,7 @@ pub(super) fn dependent_candidates<'a>(
                     .as_ref()
                     .is_none_or(|packages| packages.contains(path, stub))
         })
+        .map(|(path, stub)| (path, stub.as_ref()))
         .collect()
 }
 

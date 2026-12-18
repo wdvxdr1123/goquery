@@ -165,6 +165,10 @@ impl<'a, View> Context<'a, View> {
         self.workspace.sdk_root_path()
     }
 
+    pub(crate) fn env(&self) -> &'a crate::workspace::SessionEnv {
+        self.workspace.env()
+    }
+
     pub(crate) fn document_version_of(&self, file: &Path) -> Option<i32> {
         self.workspace.document_version(file)
     }

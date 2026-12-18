@@ -55,17 +55,18 @@ impl Workspace {
             entries: watch_limit(options, "fileWatchMaxEntries", defaults.entries)?,
         };
         self.file_watch_excludes = std::sync::Arc::new(watch_excludes(options)?);
-        // One local probe fills both defaults; it is not cached across requests.
-        let go_env = if needs_go_env(options) {
-            goenv::probe()
+        // One local probe fills both defaults; in daemon mode the probe is
+        // shared across sessions with the same toolchain environment.
+        let go_env = if needs_go_env(options, &self.env) {
+            goenv::probe(&self.env, self.shared.as_deref())
         } else {
             goenv::GoEnv::default()
         };
-        self.module_cache = dependencies::cache_root(&go_env);
+        self.module_cache = dependencies::cache_root(&go_env, &self.env);
         let os = options["goos"]
             .as_str()
             .map(str::to_owned)
-            .or_else(|| std::env::var("GOOS").ok())
+            .or_else(|| self.env.goos.clone())
             .unwrap_or_else(|| {
                 match std::env::consts::OS {
                     "macos" => "darwin",
@@ -76,7 +77,7 @@ impl Workspace {
         let arch = options["goarch"]
             .as_str()
             .map(str::to_owned)
-            .or_else(|| std::env::var("GOARCH").ok())
+            .or_else(|| self.env.goarch.clone())
             .unwrap_or_else(|| {
                 match std::env::consts::ARCH {
                     "x86_64" => "amd64",
@@ -87,7 +88,7 @@ impl Workspace {
                 .to_owned()
             });
         self.build_target = crate::buildconstraint::Target::new(&os, &arch);
-        self.cgo_disabled = std::env::var("CGO_ENABLED").is_ok_and(|value| value == "0");
+        self.cgo_disabled = self.env.cgo_enabled.as_deref() == Some("0");
         if !self.cgo_disabled {
             self.build_target.enable_tag("cgo");
         }
@@ -99,7 +100,7 @@ impl Workspace {
                     "goexperiment must be a string".into(),
                 ))?
                 .to_owned(),
-            None => std::env::var("GOEXPERIMENT").unwrap_or_default(),
+            None => self.env.goexperiment.clone().unwrap_or_default(),
         };
         self.build_target.configure_experiments(&experiments);
         self.build_target.enable_tag("gc");
@@ -112,7 +113,8 @@ impl Workspace {
             }
         }
         self.configure_view_targets();
-        self.sdk_root = sdk::discover(options, &go_env)
+        self.refresh_build_context_digest();
+        self.sdk_root = sdk::discover(options, &go_env, &self.env)
             .map_err(|error| (crate::error::INVALID_PARAMS, error))?;
         let roots = params["workspaceFolders"]
             .as_array()
@@ -145,9 +147,9 @@ fn bool_option(options: &Value, key: &str, default: bool) -> Result<bool, (i32, 
 /// explicit only when present and non-null (`""` disables SDK discovery); the
 /// module cache has no option, and a nonempty `GOMODCACHE` already matches the
 /// toolchain's answer because `go env` honors the process environment.
-fn needs_go_env(options: &Value) -> bool {
+fn needs_go_env(options: &Value, env: &super::shared::SessionEnv) -> bool {
     let explicit_goroot = options.get("goroot").is_some_and(|value| !value.is_null());
-    let explicit_gomodcache = std::env::var_os("GOMODCACHE").is_some_and(|value| !value.is_empty());
+    let explicit_gomodcache = env.gomodcache.is_some();
     !explicit_goroot || !explicit_gomodcache
 }
 

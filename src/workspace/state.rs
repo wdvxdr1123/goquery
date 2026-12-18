@@ -1,10 +1,14 @@
 //! Compact workspace ownership and package-directory metadata lookup.
 use super::packages::PackageNames;
+use super::shared::{SessionEnv, SharedCache};
 
+use crate::fxhash::FxHasher;
 use crate::index::{DiskStamp, IndexedFile};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// State for an editor-owned document: whether the buffer was modified since it
 /// last matched disk, plus the disk identity observed at that point. The disk
@@ -27,20 +31,27 @@ pub(crate) struct TraceConfig {
     pub(crate) edits: bool,
 }
 
-impl Default for TraceConfig {
-    fn default() -> Self {
+impl TraceConfig {
+    pub(crate) fn from_env(env: &SessionEnv) -> Self {
         Self {
-            queries: std::env::var_os("GOQUERY_TRACE_QUERIES").is_some(),
-            modules: std::env::var_os("GOQUERY_TRACE_MODULES").is_some(),
-            edits: std::env::var_os("GOQUERY_TRACE_EDITS").is_some(),
+            queries: env.trace_queries,
+            modules: env.trace_modules,
+            edits: env.trace_edits,
         }
     }
 }
 
-#[derive(Default)]
+impl Default for TraceConfig {
+    fn default() -> Self {
+        Self::from_env(&SessionEnv::from_process())
+    }
+}
+
 pub struct Workspace {
+    pub(crate) env: SessionEnv,
+    pub(super) shared: Option<Arc<SharedCache>>,
     pub(crate) trace: TraceConfig,
-    pub(crate) files: BTreeMap<PathBuf, IndexedFile>,
+    pub(crate) files: BTreeMap<PathBuf, Arc<IndexedFile>>,
     pub(crate) modules: HashMap<PathBuf, String>,
     /// Event-owned language metadata; one scalar per admitted module.
     pub(super) module_go_versions: HashMap<PathBuf, u16>,
@@ -75,8 +86,11 @@ pub struct Workspace {
     pub(super) sdk_packages: std::collections::HashSet<PathBuf>,
     pub(super) sdk_vendor: std::collections::HashSet<String>,
     pub(super) sdk_cmd_vendor: std::collections::HashSet<String>,
+    pub(super) sdk_vendor_digest: u64,
     pub(super) excluded_modules: Vec<PathBuf>,
     pub(super) build_target: crate::buildconstraint::Target,
+    /// Precomputed digest of `build_target` + `cgo_disabled` for O(1) shared stub lookup.
+    pub(super) build_context_digest: u64,
     /// Fixed preferred-port contexts built once during initialization.
     pub(super) view_targets: Vec<crate::buildconstraint::Target>,
     /// Sampled once from CGO_ENABLED at initialization: cgo-disabled builds
@@ -109,7 +123,102 @@ pub struct Workspace {
     /// Client document versions for open buffers; closed files stay absent.
     pub(super) versions: HashMap<PathBuf, i32>,
 }
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::with_session(SessionEnv::from_process(), None)
+    }
+}
+
 impl Workspace {
+    pub(crate) fn with_session(env: SessionEnv, shared: Option<Arc<SharedCache>>) -> Self {
+        let trace = TraceConfig::from_env(&env);
+        Self {
+            env,
+            shared,
+            trace,
+            files: BTreeMap::new(),
+            modules: HashMap::new(),
+            module_go_versions: HashMap::new(),
+            sdk_go_version: None,
+            package_names: PackageNames::default(),
+            open: HashMap::new(),
+            open_state: HashMap::new(),
+            manifest_stamps: HashMap::new(),
+            unindexed_stamps: HashMap::new(),
+            file_watch_enabled: false,
+            file_watch_limits: super::file_events::WatchLimits::default(),
+            file_watch_excludes: Arc::new(super::file_events::WatchExcludes::default()),
+            watch_signal: Arc::new(tokio::sync::Notify::new()),
+            file_watch: None,
+            recent_editor_saves: super::file_events::RecentEditorSaves::default(),
+            roots: Vec::new(),
+            folders: Vec::new(),
+            main_modules: std::collections::HashSet::new(),
+            compiler_checkout: false,
+            plan_digest: None,
+            module_cache: None,
+            dependency_packages: std::collections::HashSet::new(),
+            sdk_root: None,
+            sdk_packages: std::collections::HashSet::new(),
+            sdk_vendor: std::collections::HashSet::new(),
+            sdk_cmd_vendor: std::collections::HashSet::new(),
+            sdk_vendor_digest: 0,
+            excluded_modules: Vec::new(),
+            build_target: crate::buildconstraint::Target::default(),
+            build_context_digest: 0,
+            view_targets: Vec::new(),
+            cgo_disabled: false,
+            detached: std::collections::HashSet::new(),
+            nested_modules: HashMap::new(),
+            nested_directories: std::collections::HashSet::new(),
+            nested_files: std::collections::HashSet::new(),
+            nested_bytes: 0,
+            completion_config: crate::features::CompletionConfig::default(),
+            signature_plaintext: false,
+            semantic_config: crate::features::SemanticConfig::default(),
+            document_highlight_enabled: false,
+            diagnostics_on_save: false,
+            hierarchical_document_symbols: false,
+            watched_files_dynamic: false,
+            versions: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn env(&self) -> &SessionEnv {
+        &self.env
+    }
+
+    pub(super) fn refresh_build_context_digest(&mut self) {
+        let mut hasher = FxHasher::default();
+        self.build_target.hash(&mut hasher);
+        self.cgo_disabled.hash(&mut hasher);
+        self.build_context_digest = hasher.finish();
+    }
+
+    pub(super) fn refresh_sdk_vendor_digest(&mut self) {
+        let mut hasher = FxHasher::default();
+        let mut std_vendor: Vec<&str> = self.sdk_vendor.iter().map(String::as_str).collect();
+        std_vendor.sort_unstable();
+        std_vendor.hash(&mut hasher);
+        let mut cmd_vendor: Vec<&str> = self.sdk_cmd_vendor.iter().map(String::as_str).collect();
+        cmd_vendor.sort_unstable();
+        cmd_vendor.hash(&mut hasher);
+        self.sdk_vendor_digest = hasher.finish();
+    }
+
+    pub(super) fn stub_context_digest(&self, file: &Path) -> u64 {
+        let mut hasher = FxHasher::default();
+        self.build_context_digest.hash(&mut hasher);
+        if let Some(owner) = self.sdk_owner(file) {
+            1u8.hash(&mut hasher);
+            owner.hash(&mut hasher);
+            self.sdk_vendor_digest.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
     pub(crate) fn document_version(&self, file: &Path) -> Option<i32> {
         self.versions.get(file).copied()
     }
@@ -187,5 +296,6 @@ impl Workspace {
                         path.parent() == directory && stub.package == package
                     })
             })
+            .map(|(path, stub)| (path, stub.as_ref()))
     }
 }

@@ -162,9 +162,10 @@ fn type_eval_relations_lookup_and_writer_honor_explicit_mode() {
     let mut workspace = Workspace::default();
     let origin = std::path::PathBuf::from("a.go");
     let other = Path::new("b.go");
-    workspace
-        .files
-        .insert(origin.clone(), crate::index::index_source("package p\n"));
+    workspace.files.insert(
+        origin.clone(),
+        crate::index::index_source("package p\n").into(),
+    );
     let mut store = test_store(&workspace);
     let param = store
         .push_symbolic_parameter(&origin, "T")
@@ -322,7 +323,7 @@ fn named_origin_loads_once_and_instantiates_without_rereading_disk() {
     let mut workspace = Workspace::default();
     workspace
         .files
-        .insert(file.clone(), crate::index::index_source(source));
+        .insert(file.clone(), crate::index::index_source(source).into());
     let (interned_file, stub) = workspace.files.get_key_value(&file).expect("indexed file");
     let box_sym = stub
         .symbols

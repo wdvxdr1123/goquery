@@ -254,8 +254,8 @@ impl Workspace {
         let mut work_rules: HashMap<_, _> = HashMap::new();
         let mut seen_work = HashSet::new();
         for folder in folders {
-            let work = match std::env::var_os("GOWORK") {
-                Some(value) if value == "off" => None,
+            let work = match self.env.gowork.as_deref() {
+                Some("off") => None,
                 Some(value) if !value.is_empty() && value != "auto" => Some(PathBuf::from(value)),
                 _ => folder
                     .ancestors()

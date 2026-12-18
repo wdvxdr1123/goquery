@@ -98,13 +98,18 @@ fn gofmt_executable(context: &Context<'_>) -> Option<PathBuf> {
             return Some(found);
         }
     }
-    if let Some(root) = std::env::var_os("GOROOT")
-        && let Some(found) = executable_in(&PathBuf::from(root).join("bin"))
+    let env = context.env();
+    if let Some(root) = env.goroot.as_deref()
+        && let Some(found) = executable_in(&root.join("bin"))
     {
         return Some(found);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|directory| executable_in(&directory))
+    let names: &[&str] = if cfg!(windows) {
+        &["gofmt.exe", "gofmt"]
+    } else {
+        &["gofmt"]
+    };
+    env.find_executable(names)
 }
 
 fn executable_in(dir: &Path) -> Option<PathBuf> {

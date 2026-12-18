@@ -41,8 +41,10 @@ on Windows, or to a project's `.zed/settings.json` to scope it to one workspace:
 - No `initialization_options` are required: goquery runs `go env` once at startup
   to discover `GOROOT` and `GOMODCACHE`. Set `"goroot"` only to pin a non-default
   SDK, and pass `"goroot": ""` to disable SDK discovery in a hermetic workspace.
-- Zed passes no arguments in this mode; goquery ignores arguments either way, so
-  `["-mode=stdio"]` is also accepted.
+- Zed passes no arguments by default (standalone stdio mode); `["-mode=stdio"]`
+  is also accepted. To share one background daemon across multiple Zed windows,
+  add `"arguments": ["-remote=auto"]` under `binary` (see
+  [Shared daemon mode](#shared-daemon-mode)).
 - Zed still labels the server `gopls` in the status bar and logs; the running
   process is `goquery`.
 - Zed supports dynamic `workspace/didChangeWatchedFiles` registration, which
@@ -63,3 +65,55 @@ on Windows, or to a project's `.zed/settings.json` to scope it to one workspace:
   `"code_lens": "on"`.
 
 Continue with [configuration](configuration.md) for initialization options.
+
+## Shared daemon mode (`-remote=auto`)
+
+Like `gopls -remote=auto`, multiple editor windows (Zed, VS Code, etc.) can
+share one background `goquery` daemon while keeping each window's unsaved
+buffers, build environment (`GOOS`/`GOARCH`/`GOROOT`/`PATH`, etc.), and
+capabilities isolated.
+
+- **Zed**:
+  ```jsonc
+  {
+    "lsp": {
+      "gopls": {
+        "binary": {
+          "path": "/path/to/goquery",
+          "arguments": ["-remote=auto"]
+        }
+      }
+    }
+  }
+  ```
+- **VS Code** (`golang.go` extension):
+  ```jsonc
+  {
+    "go.alternateTools": { "gopls": "/path/to/goquery" },
+    "go.languageServerFlags": ["-remote=auto"]
+  }
+  ```
+
+Behavior and CLI flags:
+
+- `goquery -remote=auto` connects to a user+binary-scoped local daemon
+  (Windows Named Pipe on Windows; Unix Domain Socket under `$XDG_RUNTIME_DIR`,
+  `$TMPDIR` such as macOS's per-user `/var/folders/.../T`, or a short `0700`
+  `/tmp/gq-<hash>` fallback within Darwin's 104-byte socket path limit),
+  spawning one detached in the background if needed. Upgrading/rebuilding the
+  binary derives a new address so new windows never attach to a stale daemon.
+- `-remote.listen.timeout=<dur>` (default `60s`) controls how long an
+  auto-spawned daemon stays alive after the last client disconnects before
+  exiting automatically. `-remote.logfile=<path>` redirects daemon stderr.
+- `goquery serve -listen=<addr> [-listen.timeout=<dur>]` runs a daemon directly
+  (`auto`, `pipe;<name>` on Windows, `unix;<path>` on Unix, or
+  `tcp;127.0.0.1:<port>`). Omitting `-listen.timeout` keeps the daemon running
+  until interrupted or shut down.
+- `goquery remote shutdown [-remote=auto | -remote=<addr>]` asks a running
+  daemon to stop cleanly.
+- Across sessions in one daemon, immutable disk-backed declaration stubs
+  (SDK, `GOMODCACHE`, and unmodified workspace files) are deduplicated via weak
+  references (capped at 65,536 entries) and `go env` probe results are shared
+  by client toolchain environment (capped at 16 entries). Closing all windows
+  for a workspace immediately reclaims its stubs; one daemon admits at most 64
+  concurrent sessions.

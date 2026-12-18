@@ -700,7 +700,8 @@ mod tests {
             let path = dir.join(format!("f{i}.go"));
             let content = format!("package p\n// file {i}\nfunc F{i}() int {{ return {i} }}\n");
             fs::write(&path, &content).unwrap();
-            ws.files.insert(path.clone(), index_source(&content));
+            ws.files
+                .insert(path.clone(), std::sync::Arc::new(index_source(&content)));
             paths.push((path, content));
         }
         // Oversized closed file (> 64 KiB) must NOT be cached in SourceScratch.
@@ -708,8 +709,10 @@ mod tests {
         let big_padding = "a".repeat(MAX_SCRATCH_FILE_BYTES + 1024);
         let big_content = format!("package p\n// {big_padding}\nfunc Big() {{}}\n");
         fs::write(&big_path, &big_content).unwrap();
-        ws.files
-            .insert(big_path.clone(), index_source(&big_content));
+        ws.files.insert(
+            big_path.clone(),
+            std::sync::Arc::new(index_source(&big_content)),
+        );
 
         // Open file must slice directly from open buffer without entering scratch.
         let open_path = dir.join("open.go");
@@ -784,7 +787,8 @@ mod tests {
             let path = dir.join(format!("s60_{i}.go"));
             let content = format!("package p\n// {pad60}\n");
             fs::write(&path, &content).unwrap();
-            ws.files.insert(path.clone(), index_source(&content));
+            ws.files
+                .insert(path.clone(), std::sync::Arc::new(index_source(&content)));
             big_ok_paths.push(path);
         }
         for path in &big_ok_paths {

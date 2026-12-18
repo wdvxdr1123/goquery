@@ -6,6 +6,7 @@ use crate::bloom::Fingerprint;
 use crate::index::{self, IndexedFile};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Bound for dynamically supplied workspace folders; keeps the module plan and
 /// root traversal bounded when a client keeps adding folders.
@@ -210,7 +211,7 @@ impl Workspace {
                     .files
                     .get(&file)
                     .filter(|_| live)
-                    .map(declaration_snapshot);
+                    .map(|stub| declaration_snapshot(stub));
                 // Full-sync edits usually have similar sizes. Reuse an overlay
                 // allocation instead of replacing it on every keystroke, but
                 // release it when a large deletion leaves more than 2x slack.
@@ -263,7 +264,10 @@ impl Workspace {
                     if !live {
                         Vec::new()
                     } else if previous.as_ref().map(|previous| previous.fingerprint)
-                        == self.files.get(&file).map(stub_declarations_fingerprint)
+                        == self
+                            .files
+                            .get(&file)
+                            .map(|stub| stub_declarations_fingerprint(stub))
                     {
                         self.file_documents(&file)
                     } else {
@@ -276,7 +280,7 @@ impl Workspace {
                 }
             }
             WorkspaceEvent::Close(file) => {
-                let previous = self.files.get(&file).map(declaration_snapshot);
+                let previous = self.files.get(&file).map(|stub| declaration_snapshot(stub));
                 self.open.remove(&file);
                 self.open_state.remove(&file);
                 let diagnostics = if modules::configuration(&file) {
@@ -289,7 +293,10 @@ impl Workspace {
                     // document's diagnostics must be cleared (the backend does
                     // that).
                     if previous.as_ref().map(|previous| previous.fingerprint)
-                        == self.files.get(&file).map(stub_declarations_fingerprint)
+                        == self
+                            .files
+                            .get(&file)
+                            .map(|stub| stub_declarations_fingerprint(stub))
                     {
                         Vec::new()
                     } else {
@@ -325,7 +332,7 @@ impl Workspace {
                     self.confirm_disk_paths(std::slice::from_ref(&file));
                     self.all_open_documents()
                 } else {
-                    let previous = self.files.get(&file).map(declaration_snapshot);
+                    let previous = self.files.get(&file).map(|stub| declaration_snapshot(stub));
                     self.reindex(&file);
                     self.documents_after_decl_change(
                         &file,
@@ -369,16 +376,18 @@ impl Workspace {
                     let mut probes = Vec::new();
                     let mut probes_unbounded = false;
                     for file in &go_files {
-                        let previous = self.files.get(file).map(declaration_snapshot);
+                        let previous = self.files.get(file).map(|stub| declaration_snapshot(stub));
                         let next = self.indexed_file(file);
                         let declarations_changed =
                             previous.as_ref().map(|previous| previous.fingerprint)
-                                != next.as_ref().map(stub_declarations_fingerprint);
+                                != next
+                                    .as_ref()
+                                    .map(|stub| stub_declarations_fingerprint(stub));
                         dependencies_changed |= self.install_index(file, next);
                         if !declarations_changed {
                             continue;
                         }
-                        let current = self.files.get(file).map(declaration_snapshot);
+                        let current = self.files.get(file).map(|stub| declaration_snapshot(stub));
                         match changed_declaration_probes(previous.as_ref(), current.as_ref()) {
                             None => probes_unbounded = true,
                             Some(items) => {
@@ -423,7 +432,7 @@ impl Workspace {
         previous: Option<&DeclarationSnapshot>,
         importer_limit: usize,
     ) -> Vec<PathBuf> {
-        let current = self.files.get(file).map(declaration_snapshot);
+        let current = self.files.get(file).map(|stub| declaration_snapshot(stub));
         let probes = if previous.map(|p| p.fingerprint) == current.as_ref().map(|c| c.fingerprint) {
             Some(Vec::new())
         } else {
@@ -505,7 +514,7 @@ impl Workspace {
             .open
             .iter()
             .filter(|(file, _)| file.extension().is_some_and(|extension| extension == "go"))
-            .filter(|(file, _)| include(file, self.files.get(*file)))
+            .filter(|(file, _)| include(file, self.files.get(*file).map(Arc::as_ref)))
             .map(|(file, _)| file.clone())
             .collect();
         documents.sort();
@@ -519,7 +528,7 @@ impl Workspace {
     /// files under removed folders leave the index; open buffers are re-admitted
     /// as editor-owned scratch files, exactly as after initialization.
     pub(crate) fn set_folders(&mut self, folders: Vec<PathBuf>) -> Result<(), String> {
-        let folders = normalized_folders(folders);
+        let folders = normalized_folders(folders, self.env.cwd.as_deref());
         if folders == self.folders {
             return Ok(());
         }
@@ -535,7 +544,11 @@ impl Workspace {
         added: Vec<PathBuf>,
         removed: Vec<PathBuf>,
     ) -> Result<(), (i32, String)> {
-        let removed: Vec<PathBuf> = removed.into_iter().map(normalize_folder).collect();
+        let cwd = self.env.cwd.as_deref();
+        let removed: Vec<PathBuf> = removed
+            .into_iter()
+            .map(|folder| normalize_folder(folder, cwd))
+            .collect();
         let mut folders: Vec<PathBuf> = self
             .folders
             .iter()
@@ -550,10 +563,10 @@ impl Workspace {
 
 /// Absolute, duplicate-free folder list in client order, capped for bounded
 /// module/graph work.
-fn normalized_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
+fn normalized_folders(folders: Vec<PathBuf>, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut result: Vec<PathBuf> = Vec::new();
     for folder in folders {
-        let folder = normalize_folder(folder);
+        let folder = normalize_folder(folder, cwd);
         if folder.as_os_str().is_empty() || result.contains(&folder) {
             continue;
         }
@@ -565,12 +578,19 @@ fn normalized_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
     result
 }
 
-fn normalize_folder(folder: PathBuf) -> PathBuf {
+fn normalize_folder(folder: PathBuf, cwd: Option<&Path>) -> PathBuf {
     if folder.as_os_str().is_empty() {
         return folder;
     }
-    let base = std::env::current_dir().unwrap_or_default();
-    modules::absolute(&base, &folder)
+    let fallback;
+    let base = match cwd {
+        Some(base) => base,
+        None => {
+            fallback = std::env::current_dir().unwrap_or_default();
+            &fallback
+        }
+    };
+    modules::absolute(base, &folder)
 }
 
 impl Workspace {
@@ -604,7 +624,8 @@ impl Workspace {
         if !self.files.contains_key(file) {
             let next = source
                 .as_deref()
-                .and_then(|source| self.indexed_file_from(file, source, None));
+                .and_then(|source| self.indexed_file_from(file, source, None))
+                .map(Arc::new);
             if self.install_index(file, next) {
                 self.load_dependencies();
                 self.load_sdk();
@@ -618,7 +639,7 @@ impl Workspace {
                 .or_else(|| self.open.get(file).map(String::as_str))
             && let Some(stub) = self.detached_file_from(file, source)
         {
-            self.files.insert(file.to_path_buf(), stub);
+            self.files.insert(file.to_path_buf(), Arc::new(stub));
             self.detached.insert(file.to_path_buf());
             self.admit_detached_siblings(file);
             // A file under an unselected nested module mounts that module as an
@@ -648,7 +669,7 @@ impl Workspace {
 
     /// Install one indexed stub (or remove it) and report whether dependency or
     /// SDK discovery is now stale because the import set changed.
-    fn install_index(&mut self, file: &Path, next: Option<IndexedFile>) -> bool {
+    fn install_index(&mut self, file: &Path, next: Option<Arc<IndexedFile>>) -> bool {
         self.detached.remove(file);
         let discover_sdk = match (self.files.get(file), next.as_ref()) {
             (None, None) => false,
@@ -681,7 +702,7 @@ impl Workspace {
         discover_sdk
     }
 
-    pub(super) fn indexed_file(&self, file: &Path) -> Option<IndexedFile> {
+    pub(super) fn indexed_file(&self, file: &Path) -> Option<Arc<IndexedFile>> {
         if file.extension().is_none_or(|extension| extension != "go") {
             return None;
         }
@@ -696,11 +717,36 @@ impl Workspace {
             return None;
         }
         if let Some(source) = self.open_source(file) {
-            self.indexed_file_from(file, source, None)
-        } else {
-            let (source, stamp) = Self::read_source_with_stamp(file)?;
-            self.indexed_file_from(file, &source, Some(stamp))
+            return self.indexed_file_from(file, source, None).map(Arc::new);
         }
+        if let Some(shared) = &self.shared {
+            let stamp = index::DiskStamp::of(file)?;
+            let context_digest = self.stub_context_digest(file);
+            let key = super::shared::StubCacheKey {
+                path: file.to_path_buf(),
+                stamp,
+                context_digest,
+            };
+            if let Some(stub) = shared.get_stub(&key) {
+                return Some(stub);
+            }
+            let (source, read_stamp) = Self::read_source_with_stamp(file)?;
+            let stub = Arc::new(self.indexed_file_from(file, &source, Some(read_stamp))?);
+            let store_key = if read_stamp == stamp {
+                key
+            } else {
+                super::shared::StubCacheKey {
+                    path: key.path,
+                    stamp: read_stamp,
+                    context_digest,
+                }
+            };
+            shared.insert_stub(store_key, &stub);
+            return Some(stub);
+        }
+        let (source, stamp) = Self::read_source_with_stamp(file)?;
+        self.indexed_file_from(file, &source, Some(stamp))
+            .map(Arc::new)
     }
 
     pub(super) fn build_file_stub(
@@ -826,7 +872,7 @@ impl Workspace {
                 continue;
             }
             admitted += 1;
-            self.files.insert(path.clone(), stub);
+            self.files.insert(path.clone(), Arc::new(stub));
             self.detached.insert(path);
         }
     }

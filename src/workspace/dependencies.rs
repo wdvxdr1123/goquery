@@ -1,27 +1,24 @@
 //! Offline dependency mounts and import-directed declaration loading.
 use super::Workspace;
 use super::goenv::GoEnv;
+use super::shared::SessionEnv;
 use crate::index::IndexedFile;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Module cache root, preferring the toolchain's own configuration. There is no
 /// initialization option: `go env GOMODCACHE`, then the environment, then the
 /// first `GOPATH` entry and finally the per-user default. Relative candidates are
 /// ignored because cache mounts must be absolute.
-pub(super) fn cache_root(go_env: &GoEnv) -> Option<PathBuf> {
+pub(super) fn cache_root(go_env: &GoEnv, env: &SessionEnv) -> Option<PathBuf> {
     [
         go_env.gomodcache.clone(),
-        std::env::var_os("GOMODCACHE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
-        std::env::var_os("GOPATH")
-            .and_then(|value| std::env::split_paths(&value).next())
-            .map(|path| path.join("pkg/mod")),
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(|home| PathBuf::from(home).join("go/pkg/mod")),
+        env.gomodcache.clone(),
+        env.first_gopath().map(|path| path.join("pkg/mod")),
+        env.home.as_ref().map(|home| home.join("go/pkg/mod")),
     ]
     .into_iter()
     .flatten()
@@ -41,7 +38,7 @@ pub(super) fn cached_directory(cache: &Path, name: &str, version: &str) -> Optio
 /// Only previously loaded mount directories are collected: root files are handled
 /// by the seed pass and do not need a directory snapshot.
 fn mount_files_by_directory(
-    files: &BTreeMap<PathBuf, IndexedFile>,
+    files: &BTreeMap<PathBuf, Arc<IndexedFile>>,
     previous: &HashSet<PathBuf>,
 ) -> HashMap<PathBuf, Vec<PathBuf>> {
     let mut directories: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
